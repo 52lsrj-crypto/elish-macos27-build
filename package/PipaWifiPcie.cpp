@@ -969,7 +969,14 @@ void platLog(int level, const char *line) {
     // console ring and erased the lines before the crash. Print a repeat once, then every 1000th time.
     static char lastLine[160];
     static uint32_t repeats;
-    if (strstr(line, "MHI_CB_EE_RDDM") != nullptr &&
+    if ([](const char *h, const char *n) -> bool {
+            for (; *h; ++h) {
+                const char *a = h, *b = n;
+                while (*a && *b && *a == *b) { ++a; ++b; }
+                if (!*b) return true;
+            }
+            return false;
+        }(line, "MHI_CB_EE_RDDM") &&
         __atomic_exchange_n(&gWifi.fwCrashed, 1u, __ATOMIC_ACQ_REL) == 0u) {
         IOLog("pipa-wifi[%d]: %s\n", level, line);
         pipa_wifi_fault_snapshot(99u);
