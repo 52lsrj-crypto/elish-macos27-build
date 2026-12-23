@@ -1,0 +1,178 @@
+diff --git a/NvtProtocol.c b/NvtProtocol.c
+index 8ccfb86..6d71f7e 100644
+--- a/NvtProtocol.c
++++ b/NvtProtocol.c
+@@ -24,6 +24,12 @@ static const struct nvt_map map_e_cascade = {
+     .ilm_des=0x1FB528, .ilm_length=0x1FB518, .dlm_des=0x1FB52C, .dlm_length=0x1FB530,
+     .g_ilm_checksum=0x1FB500, .g_dlm_checksum=0x1FB504, .r_ilm_checksum=0x1FB520, .r_dlm_checksum=0x1FB524,
+     .bld_ilm_dlm_crc=0x1FB533, .enb_casc={0x1FB12C,0x01}};
++// Elish stock NT36523: nt36xxx_mem_map.h and elish-sm8250.dtsi.
++static const struct nvt_map map_nt36523 = {
++    .name="NT36523", .event_buf=0x2FE00, .boot_rdy=0x3F10D, .tx_auto_copy_en=0x3F7E8, .spi_dma_tx_info=0x3F7F1,
++    .ilm_des=0x3F128, .ilm_length=0x3F118, .dlm_des=0x3F12C, .dlm_length=0x3F130,
++    .g_ilm_checksum=0x3F100, .g_dlm_checksum=0x3F104, .r_ilm_checksum=0x3F120, .r_dlm_checksum=0x3F124,
++    .bld_ilm_dlm_crc=0x3F133};
+ 
+ static int bus_write(struct nvt_chip *c, size_t len) {   // scratch[0..len) already holds [offset, data...]
+     if (len > NVT_TRANSFER_LEN+1) return NVT_ERR_PARAM;
+@@ -140,7 +146,10 @@ static int write_4(struct nvt_chip *c, uint32_t addr, uint32_t v) {
+     uint8_t b[4]={(uint8_t)v,(uint8_t)(v>>8),(uint8_t)(v>>16),(uint8_t)(v>>24)};return nvt_write(c,addr,b,4);
+ }
+ static int bootloader_reset(struct nvt_chip *c) {
+-    int r=nvt_write_byte(c,c->swrst_sif,0x69);delay(c,5);return r;
++    int r=nvt_write_byte(c,c->swrst_sif,0x69);
++    if (r) return r;
++    delay(c,5);
++    return c->swrst_sif==0x3F0FE ? nvt_write_byte(c,0x3F310,0) : 0;
+ }
+ static int set_bld_crc(struct nvt_chip *c, const struct nvt_fw *fw) {
+     const struct nvt_map *m=c->map;int r;
+@@ -149,8 +158,9 @@ static int set_bld_crc(struct nvt_chip *c, const struct nvt_fw *fw) {
+     return 0;
+ }
+ static int wait_auto_copy(struct nvt_chip *c) {
++    uint32_t addr=c->map==&map_nt36523 ? c->map->spi_dma_tx_info : c->map->tx_auto_copy_en;
+     for (unsigned i=0;i<200;++i) {
+-        uint8_t v=0xff;int r=nvt_read(c,c->map->tx_auto_copy_en,&v,1);if (r) return r;
++        uint8_t v=0xff;int r=nvt_read(c,addr,&v,1);if (r) return r;
+         c->dl_wait_value=v;c->dl_polls=i+1;
+         if (!v) return 0;
+         delay(c,1);
+@@ -159,7 +169,13 @@ static int wait_auto_copy(struct nvt_chip *c) {
+ }
+ static int fw_crc_enable(struct nvt_chip *c) {
+     uint8_t clear[7]={0};int r;
+-    if ((r=nvt_write(c,c->map->event_buf+EVENT_RESET_COMPLETE,clear,sizeof(clear)))) return r;
++    size_t clear_len=sizeof(clear);
++    if (c->map==&map_nt36523) {
++        uint8_t enable;
++        if ((r=nvt_read(c,0x3F30E,&enable,1)) || (r=nvt_write_byte(c,0x3F30E,enable|0x80))) return r;
++        clear_len=1;
++    }
++    if ((r=nvt_write(c,c->map->event_buf+EVENT_RESET_COMPLETE,clear,clear_len))) return r;
+     return nvt_write_byte(c,c->map->event_buf+EVENT_HOST_CMD,HOST_CMD_ENABLE_FW_CRC);
+ }
+ static int check_reset_state(struct nvt_chip *c) {
+@@ -203,6 +219,44 @@ int nvt_identify(struct nvt_chip *c) {
+     return 0;
+ }
+ 
++int nvt_identify_nt36523(struct nvt_chip *c) {
++    c->map=NULL;
++    c->swrst_sif=0x3F0FE;
++    int r=nvt_write_byte(c,0x7FFF80,0x5A);
++    if (r) return r;
++    delay(c,11);
++    const uint32_t trim_addresses[]={0x3F004,0x1F64E};
++    for (unsigned i=0;i<2;++i) {
++        c->chip_ver_trim=trim_addresses[i];
++        for (unsigned attempt=0;attempt<5;++attempt) {
++            if ((r=bootloader_reset(c)) || (r=nvt_read(c,c->chip_ver_trim,c->id,sizeof(c->id)))) return r;
++            if (c->id[3]==0x23 && c->id[4]==0x65 && c->id[5]==0x03) {
++                c->map=&map_nt36523;
++                c->hw_crc_len=3;
++                return 0;
++            }
++            delay(c,10);
++        }
++    }
++    return NVT_ERR_CHIP;
++}
++
++int nvt_fw_parse_nt36523(struct nvt_fw *fw, const uint8_t *data, size_t size) {
++    if (size<4096 || size%4096 ||
++        (memcmp(data+size-3,"NVT",3) && memcmp(data+size-3,"MOD",3)) ||
++        (unsigned)data[size-4096]+data[size-4095]!=0xff) return NVT_ERR_FW;
++    int r=nvt_fw_parse(fw,data,size);
++    if (r) return r;
++    for (unsigned i=0;i<fw->count;++i) {
++        const struct nvt_fw_partition *p=&fw->part[i];
++        if (p->size && ((uint64_t)p->bin_addr+p->size>=size || (uint64_t)p->sram_addr+p->size>=0x800000))
++            return NVT_ERR_FW;
++    }
++    for (unsigned i=0;i<2;++i)
++        if (word_at(data,size,0x18+4*i,&fw->part[i].crc)) return NVT_ERR_FW;
++    return 0;
++}
++
+ int nvt_read_bld_crc(struct nvt_chip *c, const struct nvt_fw *fw) {
+     if (!c->map || fw->count<2) return NVT_ERR_PARAM;
+     uint8_t b[4]={0};int r;
+@@ -276,7 +330,7 @@ int nvt_download_firmware(struct nvt_chip *c, const struct nvt_fw *fw) {
+         NVT_STAGE(1,bootloader_reset(c));
+         NVT_STAGE(2,set_bld_crc(c,fw));
+         if (fw->cascade_2nd_header) {
+-            NVT_STAGE(3,nvt_write_byte(c,c->map->tx_auto_copy_en,0x56));
++            NVT_STAGE(3,nvt_write_byte(c,c->map->tx_auto_copy_en,c->map==&map_nt36523 ? 0x69 : 0x56));
+             NVT_STAGE(4,write_firmware(c,fw));
+             NVT_STAGE(5,wait_auto_copy(c));
+         } else NVT_STAGE(4,write_firmware(c,fw));
+@@ -322,6 +376,12 @@ int nvt_get_fw_info(struct nvt_chip *c, struct nvt_fw_info *info) {
+         info->fw_ver=b[0];info->x_num=b[2];info->y_num=b[3];
+         info->abs_x_max=(uint16_t)((b[4]<<8)|b[5]);info->abs_y_max=(uint16_t)((b[6]<<8)|b[7]);
+         info->fw_type=b[13];info->pid=(uint16_t)((b[35]<<8)|b[34]);
++        if (c->map==&map_nt36523) {
++            uint8_t pid[2];
++            r=nvt_read(c,c->map->event_buf+0x9a,pid,sizeof(pid));
++            if (r) return r;
++            info->pid=(uint16_t)((pid[1]<<8)|pid[0]);
++        }
+         return 0;
+     }
+     info->defaulted=1;
+@@ -367,7 +427,8 @@ int nvt_peek_frame_header(struct nvt_chip *c, uint8_t *hdr) {
+ 
+ int nvt_read_points(struct nvt_chip *c, uint8_t *data) {
+     // The stock CTP_SPI_READ of point_data at offset 0 of the event buffer's page (its index 0 is the address byte).
+-    return nvt_read(c,c->map->event_buf,data,NVT_POINT_DATA_LEN);
++    size_t len=c->map==&map_nt36523 ? NVT_POINT_CHECKSUM_LEN : NVT_POINT_DATA_LEN;
++    return nvt_read(c,c->map->event_buf,data,len);
+ }
+ int nvt_points_checksum_ok(const uint8_t *data) {
+     uint8_t sum=0;
+@@ -397,6 +458,22 @@ unsigned nvt_parse_points(const uint8_t *data, const struct nvt_fw_info *info, s
+     }
+     return n;
+ }
++
++unsigned nvt_parse_points_nt36523(const uint8_t *data, const struct nvt_fw_info *info, struct nvt_point *out, unsigned max) {
++    unsigned count=0, seen=0;
++    for (unsigned i=0;i<NVT_POINT_SLOTS && count<max;++i) {
++        const uint8_t *slot=data+6*i;
++        unsigned id=slot[0]>>3,state=slot[0]&7;
++        if (!id || id>NVT_POINT_SLOTS || (state!=1 && state!=2) || (seen&(1u<<id))) continue;
++        unsigned x=(slot[1]<<4)|(slot[3]>>4),y=(slot[2]<<4)|(slot[3]&15);
++        if (x>info->abs_x_max || y>info->abs_y_max) continue;
++        unsigned pressure=slot[5];
++        if (i<2) pressure|=(unsigned)data[62+i]<<8;
++        out[count++]=(struct nvt_point){id,state,x,y,slot[4]?slot[4]:1,pressure?pressure:1};
++        seen|=1u<<id;
++    }
++    return count;
++}
+ int nvt_wait_reset_state(struct nvt_chip *c, uint8_t state, unsigned polls) {
+     for (unsigned retry=0;retry<=polls;++retry) {
+         uint8_t b[5]={0};int r=nvt_read(c,c->map->event_buf+EVENT_RESET_COMPLETE,b,5);if (r) return r;
+diff --git a/NvtProtocol.h b/NvtProtocol.h
+index 182a448..4f544f5 100644
+--- a/NvtProtocol.h
++++ b/NvtProtocol.h
+@@ -89,8 +89,10 @@ int nvt_write_byte(struct nvt_chip *c, uint32_t addr, uint8_t value);
+ int nvt_set_page(struct nvt_chip *c, uint32_t addr);
+ 
+ int nvt_fw_parse(struct nvt_fw *fw, const uint8_t *data, size_t size);
++int nvt_fw_parse_nt36523(struct nvt_fw *fw, const uint8_t *data, size_t size);
+ // Bootloader reset, read the trim id and select the NT36532 / NT36532E memory map.
+ int nvt_identify(struct nvt_chip *c);
++int nvt_identify_nt36523(struct nvt_chip *c);
+ // Full host download with HW CRC and boot-ready handshake; returns 0 once the IC reports reset state >= 0xa0.
+ int nvt_download_firmware(struct nvt_chip *c, const struct nvt_fw *fw);
+ // Read one THP frame (NVT_THP_FRAME_LEN bytes) from the event buffer.
+@@ -145,6 +147,7 @@ int nvt_points_checksum_ok(const uint8_t *data);
+ int nvt_points_recovery(const uint8_t *data);                     // nonzero: the firmware reset or recovered, not a point report
+ // Fingers down or moving, in slot order, within the firmware's range; returns how many were written to out (at most max).
+ unsigned nvt_parse_points(const uint8_t *data, const struct nvt_fw_info *info, struct nvt_point *out, unsigned max);
++unsigned nvt_parse_points_nt36523(const uint8_t *data, const struct nvt_fw_info *info, struct nvt_point *out, unsigned max);
+ // The reset state (event buffer 0x60) reaching at least `state` within `polls` polls of 10 ms.
+ int nvt_wait_reset_state(struct nvt_chip *c, uint8_t state, unsigned polls);
+ // After nvt_download_firmware, for point-report firmware: as the stock flow, wait for the reset state to reach REK (the baseline

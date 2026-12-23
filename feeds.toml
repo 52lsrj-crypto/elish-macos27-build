@@ -1,0 +1,5 @@
+# Local SM8250 SoC profile feed for Xiaomi Pad 5 Pro Wi-Fi (elish, SM8250-AC).
+[[source]]
+name = "sm8250"
+kind = "soc"
+local = "socs/sm8250"

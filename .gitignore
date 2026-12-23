@@ -1,0 +1,18 @@
+# Local build outputs and caches
+build/
+out/
+.cache/
+*.o
+*.a
+*.adt
+*.dtb
+*.img
+*.ipsw
+*.dmg
+*.bin
+*.elf
+*.mbn
+*.tlv
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,47 @@
+Match the 32 KiB kernel stack and 64 KiB guard-page alignment to unixnu_kernel_stack_shift = 16.
+
+On elish (arm64e macOS 27.3 / 26C5035r), AppleMobileFileIntegrity's
+_CEElementIterate reads `_unixnu_kernel_stack_shift` and checks
+`(sp & ((1 << shift) - 1)) >= 0x80`.
+
+In XNU's stack_alloc_internal(), kernel_memory_allocate() reserves
+`kernel_stack_size + ptoa(3)` (32 KiB + 12 KiB = 44 KiB) aligned to
+`stack_addr_mask`, then adds `ptoa(2)` (8 KiB) to skip the two lower guard
+pages. With the original `roundup_pow2(kernel_stack_size) - 1` (0x7fff, 32 KiB),
+every usable 32 KiB stack spans `[base + 0x2000, base + 0xa000)` and STRADDLES
+the 0x8000 boundary, triggering false AMFI stack-guard panics
+("AMFI: failed to create OSDictionary copy: 14 @OSEntitlements.cpp:863") whenever
+sp crosses 0x8000..0x807f.
+
+Fix:
+1. Set KERNEL_STACK_MULTIPLIER=2 (32 KiB usable stack, 0x8000).
+2. Align `stack_addr_mask` in osfmk/kern/stack.c to
+   `roundup_pow2(kernel_stack_size + ptoa(3)) - 1` (0xffff, 64 KiB) so every
+   usable stack sits strictly inside `[base + 0x2000, base + 0xa000)` and never
+   crosses a 64 KiB boundary.
+3. Export `unixnu_kernel_stack_shift = 16` in package/LinkStubs.c.
+
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -380,7 +380,7 @@
+  * helps avoid kernel stack overflows when compiling with "-O0".
+  */
+ #ifndef KERNEL_STACK_MULTIPLIER
+-#define KERNEL_STACK_MULTIPLIER (1)
++#define KERNEL_STACK_MULTIPLIER (2)
+ #endif /* KERNEL_STACK_MULTIPLIER */
+ # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
+ #endif /* XNU_KERNEL_PRIVATE */
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -173,7 +173,7 @@
+ 		    (void *) kernel_stack_size, PAGE_SIZE);
+ 	}
+ 
+-	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
+ 	kernel_stack_mask = ~stack_addr_mask;
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);

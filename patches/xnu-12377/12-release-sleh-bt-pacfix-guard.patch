@@ -1,0 +1,34 @@
+Fix RELEASE build of sleh.c after os:macos-bt-h4-prestop-pac-guard.patch.
+
+In RELEASE builds, HAS_SET_SAVED_STATE_PC is 0 and proc_pid() is not declared in sleh.c,
+which causes archive-11-build-fileset-release-reference to fail with -Wimplicit-function-declaration.
+Guard bt_try_guard_h4_prestop_pac_fail's body on HAS_SET_SAVED_STATE_PC and declare proc_pid().
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -857,7 +857,8 @@
+ TUNABLE(bool, bt_h4_pacfix, "bt-h4-pacfix", true);
+ volatile uint64_t bt_h4_pacfix_count = 0;
+ 
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && defined(HAS_SET_SAVED_STATE_PC) && HAS_SET_SAVED_STATE_PC
++extern int proc_pid(struct proc *);
+ static bool
+ bt_is_bluetoothd(const char *name)
+ {
+@@ -919,7 +920,13 @@
+ 	    proc_pid(p), (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)count);
+ 	return true;
+ }
+-#endif /* __has_feature(ptrauth_calls) */
++#else
++static bool
++bt_try_guard_h4_prestop_pac_fail(arm_saved_state_t *state __unused)
++{
++	return false;
++}
++#endif /* __has_feature(ptrauth_calls) && HAS_SET_SAVED_STATE_PC */
+ 
+ static inline bool
+ is_platform_error(uint64_t esr)

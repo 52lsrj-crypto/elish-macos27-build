@@ -1,0 +1,214 @@
+# UniXNU Format 2 board definition for Xiaomi Pad 5 Pro Wi-Fi (elish, SM8250-AC, 8GB+256GB).
+#
+# Grounded in two real upstream repositories cloned into ../ :
+#   - elish-XNU/UniXNU-elish (hardware-proven iPadOS 17.7.11 bring-up on elish, updated 2026-12-19)
+#   - DevEslam1/UniXNU-pipa-macos27 (same SM8250-AC SoC macOS 27.3 + 3-tier SW-PAC scaffold)
+#
+# IMPORTANT STATUS:
+#   - iPadOS 17.7.11 has booted on real elish hardware (via elish-XNU/UniXNU-elish).
+#   - macOS 27.3 (26C5035r / arm64e / HAS_SW_PAC) is HOST-STAGED ONLY; it has NOT yet been
+#     compiled against xnu-12377.121.6 (requires full Xcode + iPhoneOS SDK + LLVM/LLD + macOS IPSW)
+#     and has NOT been booted on physical elish silicon.
+
+schema_version = 2
+
+[board]
+name = "elish"
+soc = "SM8250"
+soc_source = "sm8250"
+os_profile = "macos-27.3-26C5035r"
+description = "Xiaomi Pad 5 Pro Wi-Fi (elish, SM8250-AC, 8GB+256GB)"
+kit = "elish"
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "elish_macos_defconfig"
+
+[device_tree]
+# Elish DTS/DTB comes from elish-XNU/UniXNU-elish/scripts/fetch-elish-dts.py (kona-v2.1 + elish overlay)
+source = "device:dts/elish.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "VerifiedRoot",
+  "VirtioMmioBlock",
+  "RamBlock",
+  "GopFramebuffer",
+  "SoftwareAES",
+  "AppleKeyStoreState",
+  "AdrenoPM4",
+  "AdrenoFirmware",
+]
+
+# Real measured userdata partition from elish-XNU/UniXNU-elish/board.toml (LUN 0 GPT)
+[userdata]
+first_lba = 0x290000
+last_lba = 0x3b036ff
+lba_bytes = 4096
+
+[kernel]
+defconfig = "elish_macos_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8250.config",
+  "os:configs/macos.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu-12377/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "build-pipa-armcpu.py",
+  "build-libpthread-kernel.py",
+  "build-elish-ufs.py",
+  "build-elish-swpac.py",
+  "build-link-stubs.py",
+  "build-platform-power.py",
+  "build-verified-root-key.py",
+  "build-adreno650.py",
+  "build-elish-display.py",
+]
+
+[kernel.embedded_components]
+ArmCpu = "build-pipa-armcpu.py"
+RamBlock = "build-elish-ufs.py"
+VirtioMmioBlock = "build-elish-ufs.py"
+SoftwareAES = "build-elish-display.py"
+AppleKeyStoreState = "build-elish-display.py"
+
+[firmware]
+config = "elish"
+dsc = "Platforms/Xiaomi/elishPkg/elish.dsc"
+fd = "Build/elishPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Xiaomi",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "elish-macos27"
+
+[bootimg.image]
+header_version = 1
+pagesize = 4096
+base = 0
+kernel_offset = 0x8000
+tags_offset = 0x1e00000
+
+[payload]
+volume = "ELISHESP"
+size_mib = 224
+loader = "firmware"
+title = "Xiaomi Pad 5 Pro (elish): macOS 27.3 (26C5035r, SW-PAC)"
+timeout = -1
+# 8 GiB variant (8+256GB). Re-confirm via `adb shell su -c 'cat /proc/iomem'` on first device pass.
+dram_size = "0x200000000"
+panic_screen = true
+panic_reset = 8
+# Minimal bring-up args: CPU GOP rendering first (1600x2560 @ 2x), no GPU addon yet.
+# timebase-hz=24000000 scales SM8250 19.2 MHz CNTFRQ_EL0 by exact 5/4 for macOS 27 userspace.
+kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "vc-text=1",
+  "apfs-boot-shim=1",
+  "acm_fastsim=1",
+  "timebase-hz=24000000",
+  "timebase-user=1",
+  "sw-pac=canonical",
+  "sw-pac-rewrite=1",
+  "cs-lazy=1",
+  "arm64_maxoffset=0x7ffe000000",
+  "boot-payload-release=1",
+  "armcpu-edge=1",
+  "native-ufs-root=1",
+  "native-ufs-root-noverify=1",
+  "sheng-data-persist=2",
+  "elish-eth=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-retire=1",
+  "offline-key-events=1",
+  "sheng-aks=1",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "vsync=60",
+  "vsync-fixed=1",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-spi-ipi=1",
+  "sheng-disable-watchdogd=0",
+  "wdt=-1",
+]
+
+[payload.adt]
+tool = "scripts/make-elish-macos-adt.py"
+chip_id = "6050"
+owned_memory_size = "0x100000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+loader_inputs = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
+psci_method = "smc"
+packed_data_ramdisk = true
+unique_chip_id = "required"
+
+[adt.chosen.u32]
+# SM8250 has no Apple CTRR hardware; prevents machine_routines.c:3379 assert in _bsd_init -> _sdt_init.
+kernel-ctrr-to-be-enabled = 0
+ephemeral-storage = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 66560
+
+[adt.product.u32]
+"artwork-device-subtype" = 0
+"has-round-cornered-mac-display" = 0
+
+[adt.product.string]
+model = "xiaomi,elish"

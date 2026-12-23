@@ -1,0 +1,309 @@
+name: Pack elish Stage-2 macOS 27.3 boot.img (M1 kernel entry)
+
+on:
+  workflow_dispatch:
+    inputs:
+      uefi_release_tag:
+        description: "Private release tag containing verified SILICIUM_UEFI.fd and elish.dtb"
+        required: false
+        default: "uefi-elish-v2"
+        type: string
+      kernel_release_tag:
+        description: "Private release tag in elish-macos27-port containing kernel.macho"
+        required: false
+        default: "macos27-m4b2-kernel"
+        type: string
+      out_release_tag:
+        description: "Target private release tag for boot-macos27-m1.img"
+        required: false
+        default: "macos27-m1-v1"
+        type: string
+      reset_delay:
+        description: "Seconds to wait before PSCI reset (0 = no reset probe)"
+        required: false
+        default: "5"
+        type: string
+      reset_after:
+        description: "Optional Stage-4 symbol inside reset_in (empty = Stage-3 post-MMU)"
+        required: false
+        default: ""
+        type: string
+      reset_in:
+        description: "Function containing reset_after"
+        required: false
+        default: "_arm_init"
+        type: string
+      reset_occurrence:
+        description: "Which call occurrence of reset_after (1-based)"
+        required: false
+        default: "1"
+        type: string
+      reset_before:
+        description: "If true, reset right BEFORE calling reset_after"
+        required: false
+        default: "false"
+        type: string
+      extra_kernel_args:
+        description: "Optional extra space-separated kernel boot-args (e.g. 'native-ufs-probe=2' or 'smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=1 armcpu-diagnostics=1')"
+        required: false
+        default: ""
+        type: string
+
+env:
+  PRIVATE_REPO: 52lsrj-crypto/elish-macos27-port
+
+permissions:
+  contents: read
+
+jobs:
+  pack-m1:
+    name: Pack boot-macos27-m1.img (ELISHESP + kernel.macho + panic screen)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout elish-macos27-port
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build tools (clang/lld/llvm, dtc, mtools)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm gcc-aarch64-linux-gnu device-tree-compiler mtools build-essential unzip
+
+      - name: Download verified SILICIUM_UEFI.fd and elish.dtb from private release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/uefi-assets"
+          gh release download "${{ inputs.uefi_release_tag }}" \
+            -R "$PRIVATE_REPO" \
+            -p "SILICIUM_UEFI.fd" \
+            -p "elish.dtb" \
+            -D "$RUNNER_TEMP/uefi-assets" \
+            --clobber
+          ls -lh "$RUNNER_TEMP/uefi-assets"
+
+      - name: Download compiled macOS 27.3 kernel.macho from CI artifact
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kernel-art"
+          gh release download "${{ inputs.kernel_release_tag }}" \
+            -R "$PRIVATE_REPO" \
+            -p "kernel.macho" \
+            -D "$RUNNER_TEMP/kernel-art" \
+            --clobber
+          KPATH="$(find "$RUNNER_TEMP/kernel-art" -name kernel.macho | head -1)"
+          if [ -z "$KPATH" ]; then
+            echo "kernel.macho not found in artifact!"
+            exit 1
+          fi
+          cp "$KPATH" "$RUNNER_TEMP/kernel.macho"
+          ls -lh "$RUNNER_TEMP/kernel.macho"
+          shasum -a 256 "$RUNNER_TEMP/kernel.macho"
+
+      - name: Run Tier-1 offline ARM64e -> ARMv8.2-A PAC rewriter on kernel.macho
+        run: |
+          set -euo pipefail
+          python3 device/scripts/rewrite-arm64e-pac.py \
+            "$RUNNER_TEMP/kernel.macho" \
+            -o "$RUNNER_TEMP/kernel-tier1.macho" \
+            --stats --verify --allow-arm64
+          mv "$RUNNER_TEMP/kernel-tier1.macho" "$RUNNER_TEMP/kernel.macho"
+          python3 device/scripts/seal-fileset-fips-hmacs.py "$RUNNER_TEMP/kernel.macho"
+          shasum -a 256 "$RUNNER_TEMP/kernel.macho"
+
+      - name: Clone uefi-pipa BootShim + elish-uefi config + UniXNU
+        run: |
+          set -euo pipefail
+          mkdir -p unixnu-deps
+          git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-elish-base
+          git clone --depth 1 https://github.com/elish-XNU/elish-uefi.git unixnu-deps/elish-uefi
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          mkdir -p unixnu-deps/uefi-elish-base/Build/elishPkg/DEBUG_CLANGPDB/FV \
+                   unixnu-deps/uefi-elish-base/Resources/DTBs \
+                   unixnu-deps/uefi-elish-base/Resources/Configs
+          cp "$RUNNER_TEMP/uefi-assets/SILICIUM_UEFI.fd" unixnu-deps/uefi-elish-base/Build/elishPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+          cp "$RUNNER_TEMP/uefi-assets/elish.dtb" unixnu-deps/uefi-elish-base/Resources/DTBs/elish.dtb
+          cp unixnu-deps/elish-uefi/Resources/Configs/elish.toml unixnu-deps/uefi-elish-base/Resources/Configs/elish.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('unixnu-deps/uefi-elish-base/Resources/Configs/elish.toml')
+          txt = p.read_text().split('[boot_image]', 1)[0]
+          txt += (
+              '[boot_image]\n'
+              'header_version = 1\n'
+              'base = 0x0\n'
+              'kernel_offset = 0x8000\n'
+              'tags_offset = 0x1e00000\n'
+              'pagesize = 4096\n'
+          )
+          p.write_text(txt)
+          PY
+
+      - name: Prepare Milestone-1 smoke-test board.toml copy (no UFS writes, panic screen + 15s reset)
+        env:
+          PROBE_RESET_DELAY: ${{ inputs.reset_delay }}
+          PROBE_RESET_AFTER: ${{ inputs.reset_after }}
+          PROBE_RESET_IN: ${{ inputs.reset_in }}
+          PROBE_RESET_OCC: ${{ inputs.reset_occurrence }}
+          PROBE_RESET_BEFORE: ${{ inputs.reset_before }}
+          EXTRA_KERNEL_ARGS: ${{ inputs.extra_kernel_args }}
+        run: |
+          set -euo pipefail
+          cp -a device device-m1
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('device-m1/board.toml')
+          txt = p.read_text()
+          head, rest = txt.split('[payload]\n', 1)
+          # Keep sections after [payload] (e.g. [payload.adt]) intact if any
+          lines = rest.splitlines(keepends=True)
+          tail = []
+          for i, ln in enumerate(lines):
+              if ln.startswith('['):
+                  tail = lines[i:]
+                  break
+          import os
+          delay = int(os.environ.get('PROBE_RESET_DELAY', '0') or '0')
+          after = os.environ.get('PROBE_RESET_AFTER', '').strip()
+          rin = os.environ.get('PROBE_RESET_IN', '_arm_init').strip() or '_arm_init'
+          occ = int(os.environ.get('PROBE_RESET_OCC', '1') or '1')
+          before = os.environ.get('PROBE_RESET_BEFORE', 'false').lower() == 'true'
+          extra_probe = ''
+          if delay > 0:
+              extra_probe += f'entry_probe_reset_delay = {delay}\n'
+              if after:
+                  extra_probe += f'entry_probe_reset_after = "{after}"\n'
+                  extra_probe += f'entry_probe_reset_in = "{rin}"\n'
+                  extra_probe += f'entry_probe_reset_occurrence = {occ}\n'
+                  if before:
+                      extra_probe += 'entry_probe_reset_before = true\n'
+          extra_kargs = [a for a in os.environ.get('EXTRA_KERNEL_ARGS', '').split() if a]
+          kargs = [
+              "-v",
+              "serial=3",
+              "debug=0x14e",
+              "kt_fixed_zones=120",
+              "-no_slto_panic",
+              "use_contiguous_hint=0",
+              "vc-text=1",
+              "acm_fastsim=1",
+              "timebase-hz=24000000",
+              "timebase-user=1",
+              "sw-pac=canonical",
+              "sw-pac-rewrite=1",
+              "cs-lazy=1",
+              "arm64_maxoffset=0x7ffe000000",
+              "boot-payload-release=1",
+              "armcpu-edge=1",
+              *extra_kargs,
+          ]
+          m1_payload = (
+              '[payload]\n'
+              'volume = "ELISHESP"\n'
+              'size_mib = 160\n'
+              'loader = "firmware"\n'
+              'title = "elish M1: macOS 27.3 (26C5035r SW-PAC) entry"\n'
+              'timeout = -1\n'
+              'dram_size = "0x200000000"\n'
+              'panic_screen = true\n'
+              + extra_probe +
+              'pmgr_symbol = ""\n'
+              'kernel_args = [\n'
+              + ''.join(f'  "{a}",\n' for a in kargs) +
+              ']\n\n'
+          )
+          p.write_text(head + m1_payload + ''.join(tail))
+          print("Updated device-m1/board.toml [payload]")
+          # M1 smoke test boots straight to kernel entry / panic screen without a Data ramdisk seed.
+          cfg = Path('device-m1/configs/elish_macos_defconfig')
+          cfg_txt = cfg.read_text().replace('CONFIG_XNU_OWNER_DATA_MOUNT=y', 'CONFIG_XNU_OWNER_DATA_MOUNT=n')
+          cfg.write_text(cfg_txt)
+          print("Set CONFIG_XNU_OWNER_DATA_MOUNT=n in device-m1/configs/elish_macos_defconfig")
+          PY
+
+      - name: Build ELISHESP payload and pack boot-macos27-m1.img
+        run: |
+          set -euo pipefail
+          # Trim ~250 bytes from xnu-panic-screen.c so it fits elish kernel.macho's 0x9d0-byte
+          # __TEXT_EXEC.__text alignment cave (was 0xa2e bytes, 94 bytes over).
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('unixnu-deps/UniXNU/scripts/xnu-panic-screen.c')
+          txt = p.read_text()
+          # 1) Drop %.* / %.precision numeric parsing (~100B saved)
+          txt, n1 = re.subn(
+              r"u32 precision = 4000;\s*if \(c == '\.'\) \{.*?\n    \}",
+              "u32 precision = 4000;\n    if (c == '.') { c = (u8)fmt[++i]; if (c == '*') { used++; c = (u8)fmt[++i]; } else { while (c >= '0' && c <= '9') c = (u8)fmt[++i]; } }",
+              txt, count=1, flags=re.S
+          )
+          assert n1 == 1, "precision block not found"
+          # 2) Drop optional PAGE_TOTAL / PAGE_FREE footer hex prints (~60B saved)
+          txt, n2 = re.subn(
+              r'hex \(&g, "\\npages=0x",.*?\);\s*hex \(&g, "\\nfree=0x",.*?\);',
+              "(void)PAGE_TOTAL; (void)PAGE_FREE;",
+              txt, count=1, flags=re.S
+          )
+          assert n2 == 1, "pages block not found"
+          # 3) Drop PANIC_TEXT copy branch (~60B saved; BootProgress not linked in M1)
+          txt, n3 = re.subn(
+              r"if \(g->log && g->logn < PANIC_TEXT_BYTES - 1.*?\n  \}",
+              "(void)0;",
+              txt, count=1, flags=re.S
+          )
+          assert n3 == 1, "log block not found"
+          txt = txt.replace("for (unsigned i = 0; i < 24; i++)", "for (unsigned i = 0; i < 16; i++)", 1)
+          p.write_text(txt)
+          print("Trimmed xnu-panic-screen.c successfully")
+          PY
+          mkdir -p "$RUNNER_TEMP/out"
+          cd unixnu-deps/UniXNU
+          ./unixnu defconfig elish_macos_defconfig -D "$GITHUB_WORKSPACE/device-m1" --out "$GITHUB_WORKSPACE/out" --os macos-27
+          ./unixnu build payload -D "$GITHUB_WORKSPACE/device-m1" --out "$GITHUB_WORKSPACE/out" --os macos-27 \
+            --kernel "$RUNNER_TEMP/kernel.macho" \
+            --uefi "$GITHUB_WORKSPACE/unixnu-deps/uefi-elish-base" \
+            --unique-chip-id "0x454c495348323733"
+          ./unixnu bootimg -D "$GITHUB_WORKSPACE/device-m1" --out "$GITHUB_WORKSPACE/out" --os macos-27 \
+            --uefi "$GITHUB_WORKSPACE/unixnu-deps/uefi-elish-base" \
+            --dtb "$GITHUB_WORKSPACE/unixnu-deps/uefi-elish-base/Resources/DTBs/elish.dtb" \
+            -o "$RUNNER_TEMP/out/boot-macos27-m1.img"
+          ls -lh "$RUNNER_TEMP/out/boot-macos27-m1.img"
+          shasum -a 256 "$RUNNER_TEMP/out/boot-macos27-m1.img"
+
+      - name: Publish boot-macos27-m1.img to private release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.out_release_tag }}"
+          if ! gh release view "$TAG" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" \
+              --title "elish Stage-2 M1 boot-macos27-m1.img ($TAG)" \
+              --notes "Hardware-verified uefi-elish-v2 + prelinked macOS 27.3 kernel.macho (SW-PAC) + panic screen + 15s ramoops reset." \
+              --prerelease
+          fi
+          gh release upload "$TAG" -R "$PRIVATE_REPO" --clobber \
+            "$RUNNER_TEMP/out/boot-macos27-m1.img"
+
+      - name: Upload Stage-2 M1 artifact and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: elish-macos27-m1-bootimg
+          if-no-files-found: warn
+          path: |
+            out/elish/macos-27.3-26C5035r/**/payload.json
+            out/elish/macos-27.3-26C5035r/**/boot.json
+            out/elish/macos-27.3-26C5035r/**/*.log

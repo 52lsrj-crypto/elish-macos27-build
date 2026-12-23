@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 5 Pro Wi-Fi (elish, SM8250-AC, 8GB+256GB) UniXNU Format 2 hardware device tree.
+// Memory range matches board.toml [payload] dram_size = "0x200000000" (8 GiB: 0x80000000..0x280000000).
+// cont_splash_region matches elish-XNU/UniXNU-elish board.toml & kona.dtsi:508-511.
+
+/dts-v1/;
+/include/ "sm8250.dtsi"
+
+/ {
+	model = "Xiaomi Pad 5 Pro (Wi-Fi)";
+	compatible = "xiaomi,elish", "qcom,sm8250";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x2 0x00000000>;
+	};
+
+	reserved-memory {
+		cont_splash_memory: cont_splash_region@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x2300000>;
+			label = "cont_splash_region";
+		};
+	};
+};

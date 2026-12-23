@@ -1,0 +1,319 @@
+name: macOS UniXNU elish Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "Target OS profile to build on Apple Silicon macOS runner"
+        required: true
+        default: "macos-27.3"
+        type: choice
+        options:
+          - macos-27.3
+      uefi_release_tag:
+        description: "Private GitHub Release tag providing SILICIUM_UEFI.fd and elish.dtb (optional for kernel-only build)"
+        required: false
+        default: "uefi-elish-v1"
+        type: string
+      enable_swpac_tier1:
+        description: "Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter"
+        required: false
+        default: true
+        type: boolean
+      xcode:
+        description: "Xcode version on macos-26 (e.g. 26.6, or 'auto')"
+        required: false
+        default: "auto"
+        type: string
+      ipsw_url:
+        description: "Optional IPSW URL override"
+        required: false
+        default: ""
+        type: string
+      out_release_tag:
+        description: "Private release tag in elish-macos27-port for compiled kernel.macho"
+        required: false
+        default: "macos27-m4b2-kernel"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: 52lsrj-crypto/elish-macos27-port
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    name: Build elish macOS 27.3 (26C5035r, SW-PAC)
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Checkout elish-macos27-port
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and install Homebrew build tools
+        env:
+          REQUESTED_XCODE: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_XCODE" != "auto" ] && [ -n "$REQUESTED_XCODE" ]; then
+            DEV_DIR="/Applications/Xcode_${REQUESTED_XCODE}.app/Contents/Developer"
+          elif [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            DEV_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            CAND="$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            DEV_DIR="$CAND/Contents/Developer"
+          fi
+          [ -d "$DEV_DIR" ] || { echo "::error::Xcode not found at $DEV_DIR (available: $(ls -d /Applications/Xcode*.app 2>/dev/null | tr '\n' ' '))"; exit 1; }
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV_DIR"
+          brew install llvm lld mtools dtc unifdef cmake ninja
+          brew install lzfse || true
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version || true
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Run offline SW-PAC, ADT, and arm64e host checks
+        run: |
+          set -euo pipefail
+          python3 device/scripts/check-elish-macos27.py
+
+      - name: Compile elish Format 2 DTS with dtc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dtb"
+          dtc -I dts -O dtb -i device/socs/sm8250/dts \
+            -o "$RUNNER_TEMP/dtb/elish-format2.dtb" device/dts/elish.dts
+          ls -la "$RUNNER_TEMP/dtb/elish-format2.dtb"
+
+      - name: Clone upstream UniXNU and elish-uefi (shallow)
+        run: |
+          set -euo pipefail
+          mkdir -p unixnu-deps
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          git clone --depth 1 https://github.com/elish-XNU/elish-uefi.git unixnu-deps/elish-uefi
+
+      - name: Download optional SILICIUM_UEFI.fd and elish.dtb from release
+        id: uefi_assets
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          UEFI_DIR="$PWD/unixnu-deps/uefi-elish-base"
+          mkdir -p "$UEFI_DIR/Build/elishPkg/DEBUG_CLANGPDB/FV" "$UEFI_DIR/Resources/DTBs" "$RUNNER_TEMP/uefi-assets"
+          if gh release view "${{ inputs.uefi_release_tag }}" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release download "${{ inputs.uefi_release_tag }}" \
+              -R "$PRIVATE_REPO" \
+              -p "SILICIUM_UEFI.fd" \
+              -p "elish.dtb" \
+              -D "$RUNNER_TEMP/uefi-assets" \
+              --clobber
+            cp "$RUNNER_TEMP/uefi-assets/SILICIUM_UEFI.fd" "$UEFI_DIR/Build/elishPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+            cp "$RUNNER_TEMP/uefi-assets/elish.dtb" "$UEFI_DIR/Resources/DTBs/elish.dtb"
+            echo "has_uefi=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Release '${{ inputs.uefi_release_tag }}' not found; proceeding with package + kernel-only build (skipping boot.img packing)."
+            echo "has_uefi=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure UniXNU defconfig, fetch sources, IPSW, and assemble tree
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ipsw_url="${{ inputs.ipsw_url }}"
+          if [ -n "$ipsw_url" ]; then
+            export UNIXNU_IPSW="$ipsw_url"
+          fi
+          cd unixnu-deps/UniXNU
+          ./unixnu defconfig elish_macos_defconfig -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+          ./unixnu status --json -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27 | tee "$RUNNER_TEMP/status.json"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+          ./unixnu ipsw info -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+          ./unixnu ipsw fetch -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+          ./unixnu tree -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+
+      - name: Build UniXNU UEFI package (UniXNU.efi)
+        run: |
+          set -euo pipefail
+          cd unixnu-deps/UniXNU
+          ./unixnu build package -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+
+      - name: Fetch Apple IONetworkingFamily-188 headers (for ElishEthernet en0)
+        run: |
+          set -euo pipefail
+          IONET_DIR="$RUNNER_TEMP/IONetworkingFamily-188"
+          mkdir -p "$IONET_DIR"
+          curl -fsSL "https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/refs/tags/IONetworkingFamily-188" \
+            | tar -xz --strip-components=1 -C "$IONET_DIR"
+          test -f "$IONET_DIR/IONetworkController.h"
+          test -f "$IONET_DIR/IOEthernetController.h"
+          echo "ELISH_IONETWORKING_FAMILY=$IONET_DIR" >> "$GITHUB_ENV"
+
+      - name: Fetch Adreno 650 driver, ArmSmmu4K, and private a650 firmware
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          ADRENO_DIR="$RUNNER_TEMP/Adreno650"
+          SMMU_DIR="$RUNNER_TEMP/ArmSmmu4K"
+          FW_DIR="$RUNNER_TEMP/a650-fw"
+          mkdir -p "$FW_DIR"
+          git clone --depth 1 -b pipa https://github.com/xVanTuring/Adreno650.git "$ADRENO_DIR"
+          git clone --depth 1 -b pipa https://github.com/xVanTuring/ArmSmmu4K.git "$SMMU_DIR"
+          gh release download "elish-a650-fw" \
+            -R "$PRIVATE_REPO" \
+            -p "a650_gmu.bin" \
+            -p "a650_zap.elf" \
+            -p "a650_sqe.fw" \
+            -D "$FW_DIR" \
+            --clobber
+          shasum -a 256 "$FW_DIR"/*
+          echo "ELISH_ADRENO650_DIR=$ADRENO_DIR" >> "$GITHUB_ENV"
+          echo "ELISH_SMMU4K_DIR=$SMMU_DIR" >> "$GITHUB_ENV"
+          echo "ELISH_GMU_FIRMWARE=$FW_DIR/a650_gmu.bin" >> "$GITHUB_ENV"
+          echo "ELISH_ZAP_FIRMWARE=$FW_DIR/a650_zap.elf" >> "$GITHUB_ENV"
+          echo "ELISH_SQE_FIRMWARE=$FW_DIR/a650_sqe.fw" >> "$GITHUB_ENV"
+
+      - name: Fetch NT36523 touch refs, QcomGeniSpi, and private touch firmware
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          TOUCH_REFS="$RUNNER_TEMP/touch-refs"
+          GENISPI_DIR="$RUNNER_TEMP/QcomGeniSpi"
+          TFW_DIR="$RUNNER_TEMP/nt36523-fw"
+          mkdir -p "$TOUCH_REFS" "$TFW_DIR"
+          git clone --depth 1 https://github.com/UniXNU/QcomGeniSpi.git "$GENISPI_DIR"
+          mkdir -p "$TOUCH_REFS/UniXNU-pipa" "$TOUCH_REFS/PipaNovatekTouch"
+          git -C "$TOUCH_REFS/UniXNU-pipa" init -q
+          git -C "$TOUCH_REFS/UniXNU-pipa" fetch --depth=1 https://github.com/xVanTuring/UniXNU-pipa.git cdb3d62771e31d48d832853ee0c90964346d78da
+          git -C "$TOUCH_REFS/UniXNU-pipa" checkout --detach FETCH_HEAD
+          git -C "$TOUCH_REFS/PipaNovatekTouch" init -q
+          git -C "$TOUCH_REFS/PipaNovatekTouch" fetch --depth=1 https://github.com/xVanTuring/PipaNovatekTouch.git 0025115b7125b53e582f7c6934bb27610d001647
+          git -C "$TOUCH_REFS/PipaNovatekTouch" checkout --detach FETCH_HEAD
+          gh release download "elish-nt36523-fw" \
+            -R "$PRIVATE_REPO" \
+            -p "novatek_nt36523_k81a_fw01.bin" \
+            -D "$TFW_DIR" \
+            --clobber
+          shasum -a 256 "$TFW_DIR"/*
+          echo "ELISH_TOUCH_REFS=$TOUCH_REFS" >> "$GITHUB_ENV"
+          echo "ELISH_GENISPI_DIR=$GENISPI_DIR" >> "$GITHUB_ENV"
+          echo "ELISH_TOUCH_FIRMWARE=$TFW_DIR/novatek_nt36523_k81a_fw01.bin" >> "$GITHUB_ENV"
+
+      - name: Fetch QcaBluetooth and private QCA6390 radio firmware
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          QBT_DIR="$RUNNER_TEMP/QcaBluetooth"
+          RFW_DIR="$RUNNER_TEMP/qca6390-fw"
+          mkdir -p "$RFW_DIR"
+          git clone --depth 1 https://github.com/UniXNU/QcaBluetooth.git "$QBT_DIR"
+          gh release download "elish-qca6390-fw" \
+            -R "$PRIVATE_REPO" \
+            -p "elish-qca6390-fw.tar.gz" \
+            -D "$RUNNER_TEMP" \
+            --clobber
+          tar -xzf "$RUNNER_TEMP/elish-qca6390-fw.tar.gz" -C "$RFW_DIR"
+          ls -lh "$RFW_DIR"
+          echo "ELISH_QCA_BLUETOOTH_DIR=$QBT_DIR" >> "$GITHUB_ENV"
+          echo "ELISH_RADIO_FIRMWARE_DIR=$RFW_DIR" >> "$GITHUB_ENV"
+
+      - name: Cache Ath12kWifi deps and generated trees
+        id: ath12k_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            unixnu-deps/Ath12kWifi/deps
+            unixnu-deps/Ath12kWifi/out
+          key: ath12kwifi-aa9a1b024ffb-${{ runner.os }}
+
+      - name: Clone Ath12kWifi and build libPipaAth11kWifi.a (QCA6390 live Wi-Fi)
+        run: |
+          set -euo pipefail
+          ATH12K_DIR="$GITHUB_WORKSPACE/unixnu-deps/Ath12kWifi"
+          ATH11K_OUT="$RUNNER_TEMP/pipa-ath11k-wifi"
+          if [ ! -d "$ATH12K_DIR/.git" ]; then
+            if [ -d "$ATH12K_DIR" ]; then
+              mv "$ATH12K_DIR" "$RUNNER_TEMP/ath12k-cached"
+            fi
+            git clone https://github.com/UniXNU/Ath12kWifi.git "$ATH12K_DIR"
+            git -C "$ATH12K_DIR" checkout --detach aa9a1b024ffb
+            if [ -d "$RUNNER_TEMP/ath12k-cached" ]; then
+              [ -d "$RUNNER_TEMP/ath12k-cached/deps" ] && mv "$RUNNER_TEMP/ath12k-cached/deps" "$ATH12K_DIR/deps"
+              [ -d "$RUNNER_TEMP/ath12k-cached/out" ] && mv "$RUNNER_TEMP/ath12k-cached/out" "$ATH12K_DIR/out"
+              rmdir "$RUNNER_TEMP/ath12k-cached" || true
+            fi
+          fi
+          if [ ! -d "$ATH12K_DIR/deps/linux/drivers/net/wireless/ath/ath11k" ]; then
+            (cd "$ATH12K_DIR" && python3 tools/fetch-sources.py)
+          fi
+          if [ ! -d "$ATH12K_DIR/out/pinned" ] || [ ! -d "$ATH12K_DIR/out/mac80211" ]; then
+            (cd "$ATH12K_DIR" && bash tools/prepare.sh)
+          fi
+          python3 device/drivers/PipaAth11kWifi/tools/build-pipa-ath11k.py \
+            --ath12k "$ATH12K_DIR" \
+            --out "$ATH11K_OUT" \
+            --cc "$(xcrun --find clang)" \
+            --ar "$(xcrun --find ar)" \
+            --target arm64e-apple-ios27.0
+          ls -lh "$ATH11K_OUT/libPipaAth11kWifi.a"
+          echo "UNIXNU_ATH12K_DIR=$ATH12K_DIR" >> "$GITHUB_ENV"
+          echo "ELISH_ATH11K_WIFI_ARCHIVE=$ATH11K_OUT/libPipaAth11kWifi.a" >> "$GITHUB_ENV"
+
+      - name: Build macOS 27.3 XNU kernel (arm64e + SW-PAC)
+        run: |
+          set -euo pipefail
+          cd unixnu-deps/UniXNU
+          export UNIXNU_OUT="$GITHUB_WORKSPACE/out"
+          ./unixnu build kernel -D "$GITHUB_WORKSPACE/device" --out "$GITHUB_WORKSPACE/out" --os macos-27
+
+      - name: Publish compiled kernel.macho to private release (never public artifact)
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          KPATH="$(find out/elish/macos-27.3-26C5035r -name kernel.macho | head -1)"
+          test -n "$KPATH" && test -f "$KPATH"
+          ls -lh "$KPATH"
+          shasum -a 256 "$KPATH"
+          TAG="${{ inputs.out_release_tag }}"
+          if ! gh release view "$TAG" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" \
+              --title "elish kernel.macho ($TAG)" \
+              --notes "Built on public CI mirror from commit ${{ github.sha }} (private firmware never uploaded publicly)." \
+              --prerelease
+          fi
+          gh release upload "$TAG" -R "$PRIVATE_REPO" --clobber "$KPATH"
+
+      - name: Upload build logs and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: elish-macos27-build
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/status.json
+            ${{ runner.temp }}/dtb/*.dtb
+            out/elish/macos-27.3-26C5035r/**/*.log
+            out/elish/macos-27.3-26C5035r/**/payload.json
