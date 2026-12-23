@@ -344,6 +344,7 @@ struct WifiSession {
     bool hasMac = false;
     uint8_t mac[6] = {};
     bool diagnostics = false;
+    volatile uint32_t fwCrashed = 0;
     volatile uint32_t wakePending = 0;
     volatile uint32_t txQueued = 0;
     volatile uint32_t txDropped = 0;
@@ -968,8 +969,17 @@ void platLog(int level, const char *line) {
     // console ring and erased the lines before the crash. Print a repeat once, then every 1000th time.
     static char lastLine[160];
     static uint32_t repeats;
+    if (strstr(line, "MHI_CB_EE_RDDM") != nullptr &&
+        __atomic_exchange_n(&gWifi.fwCrashed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        IOLog("pipa-wifi[%d]: %s\n", level, line);
+        pipa_wifi_fault_snapshot(99u);
+        strlcpy(lastLine, line, sizeof lastLine);
+        repeats = 0;
+        return;
+    }
     if (strncmp(line, lastLine, sizeof lastLine - 1u) == 0) {
-        if ((++repeats % 1000u) == 0u) IOLog("pipa-wifi[%d]: (repeated %u times) %s\n", level, repeats, line);
+        if ((++repeats % 1000u) == 0u && !__atomic_load_n(&gWifi.fwCrashed, __ATOMIC_ACQUIRE))
+            IOLog("pipa-wifi[%d]: (repeated %u times) %s\n", level, repeats, line);
         return;
     }
     if (repeats) IOLog("pipa-wifi: previous line repeated %u times\n", repeats);
@@ -1604,6 +1614,11 @@ void wifiThread(void *, wait_result_t) {
     }
     // 96/64 MiB first (2026-12-09): with 4 KiB-rounded skb data the 4096-entry RX refill ring alone takes 16 MiB, and the
     // firmware's host-memory segments, M3 and the rings come on top; 32 MiB ran out at DP pdev attach (-ENOMEM).
+    unsigned dmaMinMb = 0;
+    PE_parse_boot_argn("pipa-wifi-dma-min", &dmaMinMb, sizeof dmaMinMb);
+    const uint64_t dmaMinPhys = static_cast<uint64_t>(dmaMinMb) << 20;
+    IOBufferMemoryDescriptor *skippedDma[4] = {};
+    unsigned skippedCount = 0;
     static const size_t kDmaTiers[] = {
         96u * 1024u * 1024u,
         64u * 1024u * 1024u,
@@ -1612,12 +1627,25 @@ void wifiThread(void *, wait_result_t) {
         16u * 1024u * 1024u,
         8u  * 1024u * 1024u,
     };
-    for (unsigned t = 0; t < sizeof(kDmaTiers) / sizeof(kDmaTiers[0]); ++t) {
-        gWifi.dmaDesc = allocContig(kDmaTiers[t]);
-        if (gWifi.dmaDesc) {
+    for (unsigned t = 0; t < sizeof(kDmaTiers) / sizeof(kDmaTiers[0]) && !gWifi.dmaDesc; ++t) {
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            IOBufferMemoryDescriptor *cand = allocContig(kDmaTiers[t]);
+            if (!cand) break;
+            if (dmaMinPhys && cand->getPhysicalAddress() < dmaMinPhys && skippedCount < 4u) {
+                IOLog("PipaWifiPcie: skipping DMA pool %llx (< %llx)\n",
+                      static_cast<unsigned long long>(cand->getPhysicalAddress()),
+                      static_cast<unsigned long long>(dmaMinPhys));
+                skippedDma[skippedCount++] = cand;
+                continue;
+            }
+            gWifi.dmaDesc = cand;
             gWifi.dmaTotal = kDmaTiers[t];
             break;
         }
+    }
+    for (unsigned s = 0; s < skippedCount; ++s) {
+        skippedDma[s]->complete();
+        skippedDma[s]->release();
     }
     if (!gWifi.dmaLock || !gWifi.dmaDesc || !gWifi.msiTargetPhys) {
         native_wifi_error = -31;
@@ -1789,12 +1817,25 @@ void wifiThread(void *, wait_result_t) {
     }
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
-    uint32_t rowTicks = 0;
+    uint32_t rowTicks = 0, spinStreak = 0;
     for (;;) {
+        if (__atomic_load_n(&gWifi.fwCrashed, __ATOMIC_ACQUIRE) != 0u) {
+            IOLog("PipaWifiPcie: MHI_CB_EE_RDDM detected; stopping wifi worker to prevent CPU/log flood\n");
+            gWifi.running = false;
+            gWifi.linkUp = false;
+            formatRows(phyPolls, "stage5-mhi-rddm-stopped");
+            break;
+        }
         platPoll();
         int active = nw_wifi_step();
         if ((++rowTicks & 0xffu) == 0u) formatRows(phyPolls, "stage5-ath11k-running");
-        if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) continue;
+        if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            if (++spinStreak < 32u) continue;
+            spinStreak = 0;
+            IOSleep(1u);
+            continue;
+        }
+        spinStreak = 0;
         unsigned waitMs = (&nw_wifi_wait_ms) ? nw_wifi_wait_ms(10u) : 5u;
         if (waitMs > 10u) waitMs = 10u;
         if (waitMs > 0u) IOSleep(waitMs);
