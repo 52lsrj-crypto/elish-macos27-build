@@ -1059,6 +1059,11 @@ void *platDmaAlloc(size_t n, uint64_t *bus) {
     memset(va, 0, aligned);
     cacheRange(va, aligned, 1);
     *bus = gWifi.dmaBus + top;
+    if (aligned >= 65536u) {
+        IOLog("PipaWifiPcie: dmaAlloc len=%zu align=%u off=%x bus=%llx phys=%llx\n",
+              aligned, align, top, static_cast<unsigned long long>(*bus),
+              static_cast<unsigned long long>(gWifi.dmaPhys + top));
+    }
     return va;
 }
 
@@ -1591,8 +1596,10 @@ void wifiThread(void *, wait_result_t) {
     // < 64 GiB); QCA6390 supports 36-bit DMA (ATH11K_PCI_DMA_MASK = 36) and 64-bit MSI LO/HI, so try <4 GiB first
     // and fall back to page-aligned 36-bit mask 0xffffff000ULL.
     auto allocContig = [](size_t bytes) -> IOBufferMemoryDescriptor * {
-        // 2 MiB-aligned first, so the 32-bit bus window starts at WPB_PCIE0_DMA_BUS_WINDOW exactly (see platDmaAlloc).
-        static const mach_vm_address_t kMasks[] = { 0xfffff000ULL, 0xfffe00000ULL, 0xffffff000ULL };
+        // 2 MiB-aligned first (<4 GiB, then <64 GiB), so the 32-bit bus window starts at WPB_PCIE0_DMA_BUS_WINDOW
+        // (0x10000000) exactly and every 1 MiB / 64 KiB QMI mem_seg inside platDmaAlloc is truly aligned on both
+        // physical and PCIe bus addresses. (Previously kMasks[0] was 0xfffff000ULL = 4 KiB-only, causing RDDM.)
+        static const mach_vm_address_t kMasks[] = { 0xffe00000ULL, 0xfffe00000ULL, 0xffff0000ULL, 0xfffff000ULL };
         for (unsigned m = 0; m < sizeof(kMasks) / sizeof(kMasks[0]); ++m) {
             IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                 kernel_task,
