@@ -129,7 +129,11 @@ jobs:
           mkdir -p unixnu-deps
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-elish-base
           git clone --depth 1 https://github.com/elish-XNU/elish-uefi.git unixnu-deps/elish-uefi
-          git clone --depth 1 https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          mkdir -p unixnu-deps/UniXNU
+          git -C unixnu-deps/UniXNU init -q
+          git -C unixnu-deps/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C unixnu-deps/UniXNU fetch --depth 1 origin 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          git -C unixnu-deps/UniXNU checkout --detach FETCH_HEAD
           mkdir -p unixnu-deps/uefi-elish-base/Build/elishPkg/DEBUG_CLANGPDB/FV \
                    unixnu-deps/uefi-elish-base/Resources/DTBs \
                    unixnu-deps/uefi-elish-base/Resources/Configs
