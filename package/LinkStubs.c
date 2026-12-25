@@ -87,19 +87,13 @@ void sheng_dpu_vblank_arm(unsigned long long a) { (void)a; }
 unsigned long long sheng_dpu_vblank_last_abs(void) { return 0; }
 void sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }
 
-/* Optional AppleKeyStoreState diagnostic hooks referenced by NativeKeyStoreEvents.late.o */
-void native_aks_call_detail(unsigned int sel, int rc, const void *a, unsigned int b, const void *c, unsigned int d)
-{ (void)sel; (void)rc; (void)a; (void)b; (void)c; (void)d; }
-int native_aks_per_user_not_found(void) { return 0; }
-int native_aks_soft_screen_lock(void) { return 0; }
+/* native_aks_call_detail, native_aks_per_user_not_found, and native_aks_soft_screen_lock
+ * are now provided by KeyStoreProbe.cpp. */
 
-/* ArmCpu optional platform sleep/idle hooks & scheduler flags */
+/* ArmCpu optional platform sleep hook & scheduler flag.
+ * arm64_platform_idle_{enter,resume}_hook and sheng_system_sleeping are now provided by BootWatchdogPolicy.c. */
 void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = 0;
-boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_local_timer,
-    boolean_t (*migrate_local_timers)(void)) = 0;
-void (*arm64_platform_idle_resume_hook)(void *cpu_id) = 0;
 int sheng_sched_has_active_gpu_render(void) { return 0; }
-volatile u32 sheng_system_sleeping = 0;
 
 /* Optional USB debug console & direct UFS store readv hooks (NativeUfs / NativeRamBlock) */
 void qcom_usb_debug_write(const char *data, unsigned long size) { (void)data; (void)size; }
@@ -162,7 +156,7 @@ volatile unsigned native_flip_changes = 0;
 int boot_reset_bootloader(char *text, unsigned size) { (void)text; (void)size; return 0; }
 volatile u32 elish_usb_marker_ready = 1;
 volatile u32 elish_usb_marker_failed = 0;
-volatile u32 native_external_display_active = 0;
+/* native_external_display_active is now provided by BootWatchdogPolicy.c. */
 
 /* Optional ath11k upper-stack telemetry/hooks referenced by T970WifiProbe.cpp
  * during Stage 1-5 PCIe0/MHI bring-up (replaced when ath11k stack is linked). */
