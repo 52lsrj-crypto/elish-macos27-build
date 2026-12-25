@@ -172,3 +172,22 @@ unsigned long long (*volatile nw_wifi_wr_clock)(void) = 0;
 void nw_wifi_wr_note(unsigned int off, unsigned int v) { (void)off; (void)v; }
 volatile unsigned int t970_wifi_stack[16];
 void t970_wifi_stack_run(unsigned long long barPa) { (void)barPa; }
+
+/* Optional weak_import hooks referenced by UniXNU/GopFramebuffer (bumped in UniXNU@05f072f).
+ * Required as concrete symbols for arm64e.kernel static link ($auth_ptr$ia). */
+_Bool native_dpu_query_ubwc_surface(unsigned long long anchor_pa, unsigned int *out_total_bytes,
+    unsigned int *out_pixel_offset, unsigned int *out_pixel_pitch, unsigned int *out_flag_pitch) {
+    (void)anchor_pa; (void)out_total_bytes; (void)out_pixel_offset;
+    (void)out_pixel_pitch; (void)out_flag_pitch;
+    return 0;
+}
+unsigned long long native_legacy_surface_plane_offset(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+unsigned long long native_legacy_surface_plane_stride(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+unsigned long long native_legacy_surface_plane_width(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+unsigned long long native_legacy_surface_plane_height(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+unsigned long long native_legacy_surface_plane_element(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+unsigned long long native_legacy_surface_plane_size(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
+void *native_legacy_surface_copy_value(void *surface, const char *key, unsigned int *seed) { (void)surface; (void)key; (void)seed; return 0; }
+int qcom_dsi_backlight_set_level(int level_q16) { (void)level_q16; return (int)0xe00002c7u; /* kIOReturnUnsupported */ }
+int sheng_backlight_set_level(int level_q16) { (void)level_q16; return (int)0xe00002c7u; }
+int qcom_dsi_backlight_set_nits(int nits_q16) { (void)nits_q16; return (int)0xe00002c7u; }
