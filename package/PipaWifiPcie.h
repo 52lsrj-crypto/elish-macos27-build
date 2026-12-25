@@ -27,12 +27,23 @@ extern volatile uint32_t native_wifi_stage_req;
 extern volatile uint32_t native_wifi_stage_done;
 extern volatile int native_wifi_error;
 extern volatile uint32_t native_wifi_msi_count;
+extern volatile uint32_t native_wifi_irq_delivered;
 extern volatile uint32_t native_wifi_netstack_ready;
 extern volatile uint32_t native_wifi_wlan_published;
 
 // Entry point invoked from board late boot (e.g. LegacyDisplayProbe.cpp or platform init) when `pipa-wifi=<1..5>`
 // or `pipa-netstack=1` is set.
 void native_wifi_probe(void);
+
+// Cleanly shut down the Wi-Fi worker and release BAR, MSI, and DMA resources
+// following the UniXNU porting teardown order (stop submissions -> stop worker -> release resources).
+void pipa_wifi_stop(void);
+
+// Power management hooks and D3cold endpoint-only veto policy (maakiopus 0217).
+int pipa_wifi_ep_d3cold_enabled(void);
+int pipa_wifi_suspend(void);
+int pipa_wifi_resume(void);
+int pipa_wifi_recover(void);
 
 // Publish IOService:/IOResources/IONetworkStack stand-in (if not already present) so configd's InterfaceNamer
 // marks Plugin:InterfaceNamer="*QUIET*" immediately instead of stalling 5 minutes on "*TIMEOUT*".
@@ -64,7 +75,7 @@ void pipa_eth_rx_packet(void *context, size_t length, pipa_wifi_pkt_reader_fn re
 void pipa_eth_rx_flush(void) __attribute__((weak_import));
 void pipa_eth_set_link(int up, uint64_t speed_bps) __attribute__((weak_import));
 void pipa_eth_set_mac(const uint8_t mac[6]) __attribute__((weak_import));
-void pipa_eth_apply_mac(void) __attribute__((weak_import));
+int pipa_eth_apply_mac(void) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

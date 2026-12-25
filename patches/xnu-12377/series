@@ -15,3 +15,5 @@
 11-iodmacommand-dma-noncoherent.patch
 12-release-sleh-bt-pacfix-guard.patch
 13-kernel-stack-32k.patch
+14-gpu-addon-verify-recreate.patch
+15-macos-addon-daemons.patch

@@ -84,13 +84,39 @@ typedef struct {
 } A650GmuGxResult;
 /* Nonzero: the bandwidth table gets a top DDR level and GX power votes it (A650Gmu.c). Set before A650GmuBuildStartup. */
 extern unsigned A650GmuDdrVote;
+/* Nonzero: enables maakiopus/linux-pipa-patches 0085 SM8250-AC 683 MHz GPU + 300 MHz GMU OPP table. */
+extern unsigned A650GmuTurboOpp;
+void A650GmuEnableMaxPerf(void);
 A650GmuStatus A650GmuPowerGx(A650GmuDevice *, unsigned perf_index, A650GmuGxResult *);
+/* Change GX perf level (1..7) on an already-powered GMU via HFI GX_BW_PERF_VOTE (msg 30). Caller serializes access. */
+A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *, unsigned perf_index, uint32_t *vote_status, uint32_t *vote_error);
+/* Pure C11 GPU DCVS policy state machine:
+ * - Configurable multi-window load average (span 1..8, default 1 in Init; GpuProbe sets 3 via gpu-dcvs-span=3).
+ * - Configurable tick hysteresis down-scaling (calm_threshold, default 8; GpuProbe sets 25 ~400 ms @ 16 ms tick).
+ * - Progressive 3-tier GPU thermal ceiling (88/92/96 C with 2 C hysteresis -> levels 5/3/1) applied strictly after
+ *   boost/load calculations (toggleable via gpu-dcvs-thermal=0|1, enabled by default). */
+enum { A650GmuDcvsMaxSpan = 8 };
+typedef struct {
+    unsigned min_level, max_level, cur_level;
+    unsigned calm_ticks, calm_threshold, thermal_capped;
+    unsigned thermal_enabled;
+    unsigned span, hist_idx, hist_count;
+    uint32_t busy_hist[A650GmuDcvsMaxSpan];
+    uint32_t changes, errors;
+} A650GmuDcvs;
+void A650GmuDcvsInit(A650GmuDcvs *, unsigned min_level, unsigned max_level, unsigned initial_level);
+void A650GmuDcvsSetCalmThreshold(A650GmuDcvs *, unsigned calm_threshold);
+void A650GmuDcvsSetSpan(A650GmuDcvs *, unsigned span);
+void A650GmuDcvsSetThermalEnabled(A650GmuDcvs *, int enabled);
+unsigned A650GmuDcvsStep(A650GmuDcvs *, uint32_t busy_permille, int boosted, int32_t temp_mc);
 /* The HFI tables for pipa: the GPU levels of the DTS gpu-opp-table_v2 (305 to 670 MHz, RPMh levels 64 to 320) and the GMU's
  * 200 MHz at MIN_SVS (48), each with an off entry, voted from the command DB's gfx/mx and cx/mx level lists (16-bit words);
  * the bandwidth table is a650_build_bw_table's single "off" level, with the BCM addresses from the command DB instead of
  * Linux's constants (they agree for MC0, SH0 and ACV; CN0 is 0x50074 on this tablet, where Linux writes 0x500a4). */
 AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes, const uint8_t *mx, size_t mx_bytes,
     const uint8_t *cx, size_t cx_bytes, uint32_t mc0, uint32_t sh0, uint32_t acv, uint32_t cn0, AdrenoHfiStartupConfig *out);
+/* Clear only CM3_FATAL in GMU_GMU2HOST_INTR_CLR (pipa_patches 0218: preserves polled MSGQ/OOB acks). */
+A650GmuStatus A650GmuClearCm3FaultOnly(A650GmuDevice *, uint32_t *fault_status_out);
 #ifdef __cplusplus
 }
 #endif

@@ -22,6 +22,7 @@
 //   - All FP/complex arithmetic is pure integer; live NEON registers are accessed via pure load/store
 //     (`str qN`/`ldr qN`/`fmov`) only when `CPACR_EL1.FPEN == 0b11`, never touching `FPSR`/`FPCR`.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -37,6 +38,7 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
 #endif
 uint64_t kvtophys(uint64_t addr);
+extern int pipa_swpac_atomic_read_el0_insn(uint64_t va, uint32_t *out_insn) __attribute__((weak_import));
 extern uint64_t native_pac_keys[11] __attribute__((weak_import));
 }
 
@@ -69,10 +71,27 @@ volatile uint64_t pipa_swpac_fjcvtzs;
 volatile uint64_t pipa_swpac_ldapr;
 volatile uint64_t pipa_swpac_fcma;
 volatile uint64_t pipa_swpac_flagm;
+volatile uint64_t pipa_swpac_frintts;
+static volatile uint32_t gUnhandledEl0Count;
+static volatile uint32_t gUnhandledEl0Insn;
+static volatile uint64_t gUnhandledEl0Pc;
+
+// Strictly lock-free: never call IOLog/kprintf from sleh_synchronous exception context.
+static inline void recordUnhandledEl0Undef(uint64_t pc, uint32_t insn, int is_el1) {
+    if (is_el1) return;
+    // Skip deliberate software traps (UDF #imm16 = 0x0000xxxx, BRK #imm16 = 0xD4200000..0xD43FFFE0)
+    if ((insn & 0xFFFF0000U) == 0x00000000U || (insn & 0xFFE0001FU) == 0xD4200000U) return;
+    __atomic_store_n(&gUnhandledEl0Insn, insn, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUnhandledEl0Pc, pc, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gUnhandledEl0Count, 1U, __ATOMIC_RELAXED);
+}
 volatile uint64_t pipa_swpac_pstate;
 volatile uint64_t pipa_swpac_sha3;
 volatile uint64_t pipa_swpac_mem_faults;
 volatile uint64_t pipa_swpac_fast_hits;
+volatile uint64_t pipa_swpac_el0_va_lo;
+volatile uint64_t pipa_swpac_el0_va_dsc;
+volatile uint64_t pipa_swpac_el0_va_hi;
 volatile uint32_t pipa_swpac_mode = SWPAC_MODE_CANONICAL;
 
 namespace {
@@ -101,19 +120,35 @@ const char *modeName(enum swpac_mode m) {
 }
 
 void updateRow(void) {
-    snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu sha3=%llu m=%s",
-             static_cast<unsigned long long>(pipa_swpac_el0_traps),
-             static_cast<unsigned long long>(pipa_swpac_el1_traps),
-             static_cast<unsigned long long>(pipa_swpac_patched),
-             static_cast<unsigned long long>(pipa_swpac_ldraa),
-             static_cast<unsigned long long>(pipa_swpac_ldapr),
-             static_cast<unsigned long long>(pipa_swpac_fcma),
-             static_cast<unsigned long long>(pipa_swpac_flagm),
-             static_cast<unsigned long long>(pipa_swpac_pstate),
-             static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
-             static_cast<unsigned long long>(pipa_swpac_sha3),
-             modeName(gCfg.mode));
+    const uint32_t uh = __atomic_load_n(&gUnhandledEl0Count, __ATOMIC_RELAXED);
+    if (uh) {
+        snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
+                 "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu ft=%llu uh=%u:%08x@%llx m=%s",
+                 static_cast<unsigned long long>(pipa_swpac_el0_traps),
+                 static_cast<unsigned long long>(pipa_swpac_patched),
+                 static_cast<unsigned long long>(pipa_swpac_ldapr),
+                 static_cast<unsigned long long>(pipa_swpac_fcma),
+                 static_cast<unsigned long long>(pipa_swpac_flagm),
+                 static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
+                 static_cast<unsigned long long>(pipa_swpac_frintts),
+                 uh,
+                 __atomic_load_n(&gUnhandledEl0Insn, __ATOMIC_RELAXED),
+                 static_cast<unsigned long long>(__atomic_load_n(&gUnhandledEl0Pc, __ATOMIC_RELAXED)),
+                 modeName(gCfg.mode));
+    } else {
+        snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
+                 "swpac: el0=%llu rw=%llu lrc=%llu s3=%llu ld=%llu ps=%llu va=%llu/%llu/%llu m=%s",
+                 static_cast<unsigned long long>(pipa_swpac_el0_traps),
+                 static_cast<unsigned long long>(pipa_swpac_patched),
+                 static_cast<unsigned long long>(pipa_swpac_ldapr),
+                 static_cast<unsigned long long>(pipa_swpac_sha3),
+                 static_cast<unsigned long long>(pipa_swpac_ldraa),
+                 static_cast<unsigned long long>(pipa_swpac_pstate),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_hi),
+                 modeName(gCfg.mode));
+    }
 }
 
 void loadBootKeys(void) {
@@ -235,10 +270,27 @@ struct TrapMemCtx {
 int safeRead32(uint64_t va, int isEl1, uint32_t *outInsn) {
     if ((va & 3ULL) != 0ULL) return -1;
     if (!isEl1) {
-        return copyin(va, outInsn, sizeof(*outInsn)) == 0 ? 0 : -1;
+        // Prefer single-copy atomic 32-bit load via AT S1E0R + phystokv so concurrent
+        // SMP Tier-2 xnuCasU32() rewrites can never produce a byte/halfword torn word.
+        if (&pipa_swpac_atomic_read_el0_insn != nullptr &&
+            pipa_swpac_atomic_read_el0_insn(va, outInsn) == 0) {
+            return 0;
+        }
+        uint32_t w1 = 0U, w2 = 0U;
+        if (copyin(va, &w1, sizeof(w1)) != 0) return -1;
+        // Page is now resident; re-read atomically (or confirm stable word) to defeat torn copyin.
+        if (&pipa_swpac_atomic_read_el0_insn != nullptr &&
+            pipa_swpac_atomic_read_el0_insn(va, outInsn) == 0) {
+            return 0;
+        }
+        if (copyin(va, &w2, sizeof(w2)) == 0 && w2 != w1) {
+            w1 = w2;
+        }
+        *outInsn = w1;
+        return 0;
     }
     if (kvtophys(va) == 0ULL) return -1;
-    *outInsn = *reinterpret_cast<const volatile uint32_t *>(static_cast<uintptr_t>(va));
+    *outInsn = __atomic_load_n(reinterpret_cast<const volatile uint32_t *>(static_cast<uintptr_t>(va)), __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -254,6 +306,17 @@ int trapReadMem(void *ctx, uint64_t addr, uint8_t sizeBytes, uint64_t *outVal) {
     if (kvtophys(addr) == 0ULL || kvtophys(addr + (uint64_t)(sizeBytes - 1U)) == 0ULL) return -1;
     memcpy(&val, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), sizeBytes);
     *outVal = val;
+    return 0;
+}
+
+int trapWriteMem(void *ctx, uint64_t addr, uint8_t sizeBytes, uint64_t val) {
+    if (sizeBytes != 1U && sizeBytes != 2U && sizeBytes != 4U && sizeBytes != 8U) return -1;
+    TrapMemCtx *m = static_cast<TrapMemCtx *>(ctx);
+    if (!m->isEl1) {
+        return (copyout(&val, addr, sizeBytes) == 0) ? 0 : -1;
+    }
+    if (kvtophys(addr) == 0ULL || kvtophys(addr + (uint64_t)(sizeBytes - 1U)) == 0ULL) return -1;
+    memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), &val, sizeBytes);
     return 0;
 }
 
@@ -318,7 +381,7 @@ bool PipaSwPac::start(IOService *provider) {
     if (provider && !IOService::start(provider)) return false;
     setName("PipaSwPac");
     publishTelemetry();
-    registerService();
+    if (provider) registerService();
     return true;
 }
 
@@ -337,6 +400,7 @@ void PipaSwPac::publishTelemetry(void) {
     setProperty("LRCPCEmulated", static_cast<uint64_t>(pipa_swpac_ldapr), 64);
     setProperty("FCMAEmulated", static_cast<uint64_t>(pipa_swpac_fcma), 64);
     setProperty("FlagMEmulated", static_cast<uint64_t>(pipa_swpac_flagm), 64);
+    setProperty("FRINTTSEmulated", static_cast<uint64_t>(pipa_swpac_frintts), 64);
     setProperty("PstateEmulated", static_cast<uint64_t>(pipa_swpac_pstate), 64);
     setProperty("SHA3Emulated", static_cast<uint64_t>(pipa_swpac_sha3), 64);
     setProperty("MemoryFaults", static_cast<uint64_t>(pipa_swpac_mem_faults), 64);
@@ -354,7 +418,8 @@ static inline bool swpacIsPatchedNativeInsn(uint32_t insn) {
     return (insn == 0xd503201fu || insn == 0xd65f03c0u ||
             (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
             (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
-            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u);
+            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u || (insn & 0x3ffffc00u) == 0x089ffc00u ||
+            (insn & 0xffffffe0u) == 0xaa1f03e0u);
 }
 
 extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {
@@ -378,6 +443,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) recordUnhandledEl0Undef(pc, insn, is_el1);
         return 0;
     }
 
@@ -389,6 +455,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) recordUnhandledEl0Undef(pc, insn, is_el1);
         return 0;
     }
     if (__builtin_expect(d.priv_el1 && !is_el1, 0)) return 0;
@@ -403,7 +470,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         uint64_t total = is_el1
             ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
             : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
             updateRow();
         }
         return 1;
@@ -431,6 +498,11 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         }
 
         incRelaxed(&pipa_swpac_fast_hits);
+        if (!is_el1) {
+            if (pc < 0x180000000ULL) incRelaxed(&pipa_swpac_el0_va_lo);
+            else if (pc < 0x380000000ULL) incRelaxed(&pipa_swpac_el0_va_dsc);
+            else incRelaxed(&pipa_swpac_el0_va_hi);
+        }
         uint64_t total = is_el1
             ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
             : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
@@ -440,7 +512,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
                 incRelaxed(&pipa_swpac_patched);
             }
         }
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
             updateRow();
         }
         return 1;
@@ -455,9 +527,10 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     st.cpsr       = ss->cpsr;
     st.is_el1     = is_el1 ? 1U : 0U;
     st.elr_nested = ss->pc;
+    st.fpcr       = ns ? ns->fpcr : 0U;
 
     TrapMemCtx mctx = { is_el1, ns };
-    struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128 };
+    struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128, trapWriteMem };
     struct swpac_exec_result res;
     swpac_emulate_decoded(&st, &d, &gCfg, &mops, &res);
 
@@ -490,6 +563,8 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     case SWPAC_OP_LDAPRH:
     case SWPAC_OP_LDAPR32:
     case SWPAC_OP_LDAPR64:
+    case SWPAC_OP_LDAPUR:
+    case SWPAC_OP_STLUR:
         incRelaxed(&pipa_swpac_ldapr);
         break;
     case SWPAC_OP_FCADD:
@@ -501,7 +576,13 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     case SWPAC_OP_RMIF:
     case SWPAC_OP_SETF8:
     case SWPAC_OP_SETF16:
+    case SWPAC_OP_AXFLAG:
+    case SWPAC_OP_XAFLAG:
         incRelaxed(&pipa_swpac_flagm);
+        break;
+    case SWPAC_OP_FRINTTS_SCALAR:
+    case SWPAC_OP_FRINTTS_VEC:
+        incRelaxed(&pipa_swpac_frintts);
         break;
     case SWPAC_OP_MRS_DIT:
     case SWPAC_OP_MSR_DIT_REG:
@@ -533,7 +614,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         }
     }
 
-    if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+    if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
         updateRow();
     }
     return 1;
@@ -563,9 +644,14 @@ extern "C" void pipa_swpac_probe(void) {
 
     if (!gService) {
         gService = OSTypeAlloc(PipaSwPac);
-        if (gService && (!gService->init() || !gService->start(nullptr))) {
-            gService->release();
-            gService = nullptr;
+        if (gService) {
+            IOService *plat = IOService::getPlatform();
+            bool ok = gService->init() &&
+                      (plat ? (gService->attach(plat) && gService->start(plat)) : gService->start(nullptr));
+            if (!ok) {
+                gService->release();
+                gService = nullptr;
+            }
         }
     } else {
         gService->publishTelemetry();

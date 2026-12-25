@@ -151,7 +151,11 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
      * fault), then a6xx_gmu_rpmh_init for the a650 and a6xx_rpmh_stop. */
     r->phase = 2;
     d->boot_attempted = 1;
-    if (core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
+    /* maakiopus/linux-pipa-patches 0220: GMU_GMU2HOST_INTR_MASK resets to 0 when GMU power
+     * domain was off. Mask all HFI bits (~0u) BEFORE booting GMU so HFI replies do not
+     * spuriously fire the IRQ line while polls wait for MSGQ / OOB acks. */
+    if (core_write(d, GMU_GMU2HOST_INTR_MASK, ~0u, r) ||
+        core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
         core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = check_faults(d, r);
     if (status != A650GmuSuccess) goto failed;
@@ -304,8 +308,9 @@ A650GmuStatus A650GmuColdStart(A650GmuDevice *d, const A650GmuConfig *c, const A
     if (status != A650GmuSuccess) return status;
     r->protocol_status = AdrenoHfiStartupRun(&d->startup, &d->hfi, config, &services, &r->protocol);
     if (r->protocol_status == AdrenoHfiStartupSuccess) {
-        /* a6xx_gmu_resume after a6xx_hfi_start: clear GMU2HOST and unmask only the CM3 fault. */
-        if (core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, &r->load) || core_write(d, GMU_GMU2HOST_INTR_MASK, ~CM3_FATAL, &r->load) ||
+        /* Ported from maakiopus/linux-pipa-patches 0218-drm-msm-a6xx-hfi-irq-clears-only-the-cm3-fault:
+         * Clear only CM3_FATAL in GMU2HOST_INTR_CLR so polled HFI MSGQ / OOB ack bits are never dropped. */
+        if (core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &r->load) || core_write(d, GMU_GMU2HOST_INTR_MASK, ~CM3_FATAL, &r->load) ||
             d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
         return A650GmuSuccess;
     }
@@ -331,6 +336,8 @@ static int hfi_wait(void *cookie) {A650GmuDevice *d = cookie; return d->services
  * copy moved 41 MB in 2.6 ms, about 16 GB/s, where the LPDDR5 reaches twice that). kgsl lets the GMU vote the same BCMs. 0 by default
  * (the host tests' table), the board sets it. */
 unsigned A650GmuDdrVote;
+unsigned A650GmuTurboOpp;
+void A650GmuEnableMaxPerf(void) { A650GmuDdrVote = 1u; A650GmuTurboOpp = 1u; }
 A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxResult *r)
 {
     if (!r) return A650GmuArgument;
@@ -346,8 +353,16 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (r->vote_status != AdrenoHfiSuccess) return r->vote_status == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
     if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A650GmuIoError;
     A650GmuStatus status = A650GmuTimeout;
-    for (r->oob_polls = 1; r->oob_polls <= 100; ++r->oob_polls) {
+    /* Bounded fault-safe OOB wait (200 ms ceiling; linux-pipa-patches 0219 max is 2000 ms): abort immediately on CM3_FATAL. */
+    for (unsigned poll = 1u; poll <= 2000u; ++poll) {
+        r->oob_polls = poll;
         if (core_read(d, GMU_GMU2HOST_INTR_INFO, &r->oob_info, &io)) return A650GmuIoError;
+        if (r->oob_info & CM3_FATAL) {
+            d->poisoned = 1;
+            d->hfi.poisoned = 1;
+            (void)core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &io);
+            return A650GmuFault;
+        }
         if (r->oob_info & (1u << OOB_GPU_SET_ACK)) {status = A650GmuSuccess; break;}
         if (d->services.wait_us(d->services.cookie, 100)) return A650GmuClockError;
     }
@@ -358,14 +373,163 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     return status;
 }
 
+A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *d, unsigned perf_index, uint32_t *vote_status, uint32_t *vote_error)
+{
+    if (vote_status) *vote_status = 0;
+    if (vote_error) *vote_error = 0;
+    if (!d || perf_index < 1 || perf_index > 7) return A650GmuArgument;
+    if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
+    if (!d->startup.completed) return A650GmuStateMismatch;
+    uint32_t cm3_fault = 0u;
+    A650GmuStatus clr_st = A650GmuClearCm3FaultOnly(d, &cm3_fault);
+    if (clr_st == A650GmuIoError) {
+        return A650GmuIoError;
+    }
+    if (clr_st == A650GmuFault) {
+        d->poisoned = 1;
+        d->hfi.poisoned = 1;
+        if (vote_error) *vote_error = cm3_fault;
+        return A650GmuFault;
+    }
+    const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
+    uint32_t out[16]; size_t count = 0;
+    uint32_t err = 0;
+    const AdrenoHfiStatus st = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &err);
+    if (vote_status) *vote_status = (uint32_t)st;
+    if (vote_error) *vote_error = err;
+    if (st != AdrenoHfiSuccess) {
+        (void)A650GmuClearCm3FaultOnly(d, &cm3_fault);
+        if (cm3_fault) {
+            d->poisoned = 1;
+            d->hfi.poisoned = 1;
+            if (vote_error) *vote_error = cm3_fault;
+            return A650GmuFault;
+        }
+        return st == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
+    }
+    return A650GmuSuccess;
+}
+
+void A650GmuDcvsInit(A650GmuDcvs *s, unsigned min_level, unsigned max_level, unsigned initial_level)
+{
+    if (!s) return;
+    *s = (A650GmuDcvs){0};
+    if (min_level < 1u) min_level = 1u;
+    if (min_level > 7u) min_level = 7u;
+    if (max_level < min_level) max_level = min_level;
+    if (max_level > 7u) max_level = 7u;
+    if (initial_level < min_level) initial_level = min_level;
+    if (initial_level > max_level) initial_level = max_level;
+    s->min_level = min_level;
+    s->max_level = max_level;
+    s->cur_level = initial_level;
+    s->calm_threshold = 8u;
+    s->thermal_enabled = 1u;
+    s->span = 1u;
+}
+
+void A650GmuDcvsSetCalmThreshold(A650GmuDcvs *s, unsigned calm_threshold)
+{
+    if (!s) return;
+    s->calm_threshold = calm_threshold ? calm_threshold : 8u;
+}
+
+void A650GmuDcvsSetSpan(A650GmuDcvs *s, unsigned span)
+{
+    if (!s) return;
+    if (span < 1u) span = 1u;
+    if (span > A650GmuDcvsMaxSpan) span = A650GmuDcvsMaxSpan;
+    s->span = span;
+    s->hist_idx = 0u;
+    s->hist_count = 0u;
+}
+
+void A650GmuDcvsSetThermalEnabled(A650GmuDcvs *s, int enabled)
+{
+    if (!s) return;
+    s->thermal_enabled = enabled ? 1u : 0u;
+    if (!s->thermal_enabled) s->thermal_capped = 0u;
+}
+
+static unsigned dcvsThermalTier(unsigned prev, int32_t temp_mc)
+{
+    if (temp_mc <= 0) return prev;
+    /* Progressive 88 / 92 / 96 C ceiling with 2 C release hysteresis (LLM-Docs gpu-dcvs-thermal). */
+    unsigned tier = prev;
+    if (temp_mc >= 96000) tier = 3u;
+    else if (temp_mc >= 92000 && tier < 2u) tier = 2u;
+    else if (temp_mc >= 88000 && tier < 1u) tier = 1u;
+
+    if (tier == 3u && temp_mc <= 94000) tier = 2u;
+    if (tier == 2u && temp_mc <= 90000) tier = 1u;
+    if (tier == 1u && temp_mc <= 86000) tier = 0u;
+    return tier;
+}
+
+unsigned A650GmuDcvsStep(A650GmuDcvs *s, uint32_t busy_permille, int boosted, int32_t temp_mc)
+{
+    if (!s) return 1u;
+    /* Multi-window load moving average (span 1..8). */
+    const unsigned span = (s->span >= 1u && s->span <= A650GmuDcvsMaxSpan) ? s->span : 1u;
+    s->busy_hist[s->hist_idx] = busy_permille;
+    s->hist_idx = (s->hist_idx + 1u) % span;
+    if (s->hist_count < span) ++s->hist_count;
+    uint64_t sum = 0u;
+    for (unsigned i = 0u; i < s->hist_count; ++i) sum += s->busy_hist[i];
+    const uint32_t avg_busy = (uint32_t)(sum / s->hist_count);
+
+    unsigned want = s->cur_level;
+    if (boosted || avg_busy >= 150u) {
+        s->calm_ticks = 0u;
+        want = s->max_level;
+    } else {
+        const unsigned threshold = s->calm_threshold ? s->calm_threshold : 8u;
+        if (want > s->min_level) {
+            if (++s->calm_ticks >= threshold) {
+                want = want > 5u ? 5u : s->min_level;
+                s->calm_ticks = 0u;
+            }
+        } else {
+            s->calm_ticks = 0u;
+        }
+    }
+    if (want < s->min_level) want = s->min_level;
+    if (want > s->max_level) want = s->max_level;
+
+    /* Progressive GPU thermal ceiling applied strictly AFTER floor/touch/wake boost. */
+    if (s->thermal_enabled) {
+        s->thermal_capped = dcvsThermalTier(s->thermal_capped, temp_mc);
+        if (s->thermal_capped) {
+            static const unsigned kTierCap[4] = {7u, 5u, 3u, 1u};
+            unsigned cap = kTierCap[s->thermal_capped <= 3u ? s->thermal_capped : 3u];
+            if (cap > s->max_level) cap = s->max_level;
+            if (cap < 1u) cap = 1u;
+            if (want > cap) want = cap;
+            s->calm_ticks = 0u;
+        }
+    } else {
+        s->thermal_capped = 0u;
+    }
+    return want;
+}
+
 AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes, const uint8_t *mx, size_t mx_bytes,
     const uint8_t *cx, size_t cx_bytes, uint32_t mc0, uint32_t sh0, uint32_t acv, uint32_t cn0, AdrenoHfiStartupConfig *out)
 {
     /* DTS gpu-opp-table_v2 (opp-hz, opp-microvolt = RPMh level), with the off entry Linux's a6xx_gmu_pwrlevels_probe adds;
      * the GMU's single OPP of sm8250.dtsi gmu_opp_table (200 MHz, RPMH_REGULATOR_LEVEL_MIN_SVS = 48). */
-    static const uint64_t gpu_hz[8] = {0, 305000000, 400000000, 441600000, 490000000, 525000000, 587000000, 670000000};
-    static const uint32_t gpu_level[8] = {0, 64, 128, 144, 192, 224, 256, 320};
-    static const uint64_t gmu_hz[2] = {0, 200000000};
+    /* Opt-in SM8250-AC max-perf table from maakiopus/linux-pipa-patches
+     * 0085-arm64-dts-qcom-sm8250-optimize-GPU-OPP-table.patch (683 MHz GPU + 300 MHz GMU).
+     * Default remains stock 305..670 MHz / 200 MHz GMU unless A650GmuTurboOpp != 0. */
+    static const uint64_t gpu_hz_stock[8] = {0, 305000000, 400000000, 441600000, 490000000, 525000000, 587000000, 670000000};
+    static const uint32_t gpu_level_stock[8] = {0, 64, 128, 144, 192, 224, 256, 320};
+    static const uint64_t gpu_hz_turbo[8] = {0, 150000000, 205000000, 330000000, 400000000, 510000000, 587000000, 683000000};
+    static const uint32_t gpu_level_turbo[8] = {0, 64, 64, 64, 128, 224, 256, 320};
+    static const uint64_t gmu_hz_stock[2] = {0, 200000000};
+    static const uint64_t gmu_hz_turbo[2] = {0, 300000000};
+    const uint64_t *gpu_hz = A650GmuTurboOpp ? gpu_hz_turbo : gpu_hz_stock;
+    const uint32_t *gpu_level = A650GmuTurboOpp ? gpu_level_turbo : gpu_level_stock;
+    const uint64_t *gmu_hz = A650GmuTurboOpp ? gmu_hz_turbo : gmu_hz_stock;
     static const uint32_t gmu_level[2] = {0, 48};
     if (!out || !gfx || !mx || !cx || !mc0 || !sh0 || !acv || !cn0) return AdrenoHfiStartupInvalid;
     AdrenoHfiStartupConfig c = {0};
@@ -393,4 +557,23 @@ AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes,
     if (AdrenoHfiStartupValidate(&c) != AdrenoHfiStartupSuccess) return AdrenoHfiStartupInvalid;
     *out = c;
     return AdrenoHfiStartupSuccess;
+}
+
+/* maakiopus/linux-pipa-patches 0218: HFI IRQ handler MUST clear only CM3_FATAL so polled
+ * MSGQ and OOB_GPU_SET_ACK bits in GMU_GMU2HOST_INTR_INFO are never lost. */
+A650GmuStatus A650GmuClearCm3FaultOnly(A650GmuDevice *d, uint32_t *fault_status_out)
+{
+    A650GmuResult io = {0};
+    uint32_t raw = 0u;
+    if (fault_status_out) *fault_status_out = 0u;
+    if (!d) return A650GmuArgument;
+    if (core_read(d, GMU_GMU2HOST_INTR_INFO, &raw, &io)) return A650GmuIoError;
+    uint32_t cm3_only = raw & CM3_FATAL;
+    if (cm3_only) {
+        if (core_write(d, GMU_GMU2HOST_INTR_CLR, cm3_only, &io) || d->io.barrier(d->io.cookie)) {
+            return A650GmuIoError;
+        }
+    }
+    if (fault_status_out) *fault_status_out = cm3_only;
+    return cm3_only ? A650GmuFault : A650GmuSuccess;
 }

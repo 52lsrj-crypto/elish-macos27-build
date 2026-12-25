@@ -374,20 +374,60 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     CHECK(swpac_compute_rewrite(0xd500419fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
     CHECK(swpac_compute_rewrite(0xd50343dfu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
 
-    // System-register forms of DIT/SSBS + FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
-    CHECK(swpac_compute_rewrite(0xd51b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR DIT, x0
-    CHECK(swpac_compute_rewrite(0xd53b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, DIT
-    CHECK(swpac_compute_rewrite(0xd51b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR SSBS, x0
-    CHECK(swpac_compute_rewrite(0xd53b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, SSBS
+    // FEAT_SB (SB 0xD50330FF -> NOP) and system-register forms of DIT/SSBS (parity with Tier-1 static rewriter):
+    CHECK(swpac_compute_rewrite(SWPAC_INSN_SB, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP && p.kind == SWPAC_RW_NOP_PSTATE_IMM);
+    CHECK(swpac_compute_rewrite(SWPAC_INSN_SB, 0, &p) == SWPAC_PATCH_ERR_MODE);
+    CHECK(swpac_compute_rewrite(0xd51b42a0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MSR DIT, x0 -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42a0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xaa1f03e0u);          // MRS x0, DIT -> MOV x0, xzr
+    CHECK(swpac_compute_rewrite(0xd53b42bfu, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MRS xzr, DIT -> NOP
+    CHECK(swpac_compute_rewrite(0xd51b42c3u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MSR SSBS, x3 -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42c2u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xaa1f03e2u);          // MRS x2, SSBS -> MOV x2, xzr
+    CHECK(swpac_compute_rewrite(0xd53b42dfu, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MRS xzr, SSBS -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42a0u, 0, &p) == SWPAC_PATCH_ERR_MODE);                                 // QARMA mode still refuses!
+    // FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
     CHECK(swpac_compute_rewrite(0x6e82e420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCADD v0.4s, v1.4s, v2.4s, #90
     CHECK(swpac_compute_rewrite(0x6e82c420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCMLA v0.4s, v1.4s, v2.4s, #0
+    // ARMv8.4 FEAT_LRCPC2 zero-offset LDAPUR* -> LDAR* and STLUR* -> STLR*
+    CHECK(swpac_compute_rewrite(0xd9400041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xc8dffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0x994003e0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0x88dfffe0u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0xd9000041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xc89ffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0x19000041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0x089ffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0xd9408041u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+    CHECK(swpac_compute_rewrite(0xd9008041u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
     CHECK(swpac_compute_rewrite(0xd500401fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // CFINV
     CHECK(swpac_compute_rewrite(0x3a00080du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF8 w0
     CHECK(swpac_compute_rewrite(0x3a00480du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF16 w0
     CHECK(swpac_compute_rewrite(0xba00040fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // RMIF x0, #0, #0xf
 }
 
+static void test_el0_va_allowed(void) {
+    // Below standalone minimum (PAGEZERO / NULL) -> always refused
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000000000000ULL, 1) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x00000000ffffffffULL, 1) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x00000000ffffffffULL, 0) == 0);
+
+    // Standalone Mach-O range [0x100000000, 0x180000000) -> gated by allow_standalone
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100000000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100400000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000017ffffffcULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100000000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100400000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000017ffffffcULL, 0) == 0);
+
+    // Dyld shared cache [0x180000000, 0x380000000) -> always allowed (8 GiB macOS 27 shared region)
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000037ffffffcULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000037ffffffcULL, 1) == 1);
+
+    // Above shared cache max -> refused
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000380000000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000380000000ULL, 1) == 0);
+}
+
 int main(void) {
+    test_el0_va_allowed();
     test_ret_br_blr_rewrites();
     test_pac_aut_xpac_and_refusals();
     test_ldraa_ldrab_exhaustive_bounds();

@@ -509,8 +509,15 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     // point in each direction (1 = native pixels). This is not physical pixel density,
     // panel timing, an Apple device identity or a synthesized mode list.
     unitScaleChosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+    uint32_t desiredRotation=video.v_rotate;
+    {
+        unsigned rotArg=0;
+        if(PE_parse_boot_argn("elish-rot",&rotArg,sizeof(rotArg)) || PE_parse_boot_argn("pipa-rot",&rotArg,sizeof(rotArg))) {
+            desiredRotation=(rotArg==0u||rotArg==90u||rotArg==180u||rotArg==270u)?rotArg:0u;
+        }
+    }
     if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",enabled,unitScaleAdded) ||
-       !publishOrMatchWord(unitScaleChosen,"display-rotation",video.v_rotate,unitRotationAdded)) {
+       !publishOrMatchWord(unitScaleChosen,"display-rotation",desiredRotation,unitRotationAdded)) {
         finishUnitScalePolicy(false);return false;
     }
     OSData *scale=OSDynamicCast(OSData,unitScaleChosen->getProperty("display-scale"));
@@ -521,7 +528,8 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     }
     memcpy(&actualScale,scale->getBytesNoCopy(),4);memcpy(&actualRotation,rotation->getBytesNoCopy(),4);
     native_legacy_chosen_scale=actualScale;native_legacy_chosen_rotation=actualRotation;
-    native_legacy_unit_scale_status=actualScale==enabled && actualRotation==video.v_rotate?0:2;
+    native_legacy_unit_scale_status=actualScale==enabled && actualRotation==desiredRotation?0:2;
+    IOLog("LegacyDisplayProbe: display-scale=%u display-rotation=%u\n",actualScale,actualRotation);
     if(native_legacy_unit_scale_status){finishUnitScalePolicy(false);return false;}
     return true;
 }

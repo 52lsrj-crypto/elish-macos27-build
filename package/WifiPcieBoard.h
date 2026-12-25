@@ -1003,6 +1003,9 @@ static inline int wpb_wlan_mac_valid(const uint8_t mac[WPB_WLAN_MAC_LEN]) {
     return (or_all != 0u) && (and_all != 0xffu);
 }
 
+// Fixed salt so derived MAC is distinct from raw hardware serials while staying deterministic per device.
+#define WPB_WLAN_MAC_SALT 0x50495041574c414eULL
+
 // Derive a deterministic locally-administered unicast MAC (02:xx:xx:xx:xx:xx) for early boot before wlan_mac.bin is read.
 static inline void wpb_wlan_derive_fallback_mac(uint64_t seed, uint8_t mac_out[WPB_WLAN_MAC_LEN]) {
     if (!mac_out) return;
@@ -1021,6 +1024,36 @@ static inline void wpb_wlan_derive_fallback_mac(uint64_t seed, uint8_t mac_out[W
         mac_out[0] = 0x02u;
         mac_out[5] = 0x01u;
     }
+}
+
+// Derive one persistent locally-administered unicast MAC from DT /chosen/unique-chip-id (or salt alone if absent).
+static inline void wpb_wlan_derive_persistent_mac(const uint8_t *unique_chip_id, size_t len,
+                                                  uint8_t mac_out[WPB_WLAN_MAC_LEN]) {
+    uint64_t seed = WPB_WLAN_MAC_SALT;
+    if (unique_chip_id && len > 0u) {
+        size_t n = len < 8u ? len : 8u;
+        uint64_t chip = 0u;
+        for (size_t i = 0; i < n; ++i) chip |= (uint64_t)unique_chip_id[i] << (i * 8u);
+        seed ^= chip;
+    }
+    wpb_wlan_derive_fallback_mac(seed, mac_out);
+}
+
+// Format a persistent wlan_mac.bin payload ("Intf0MacAddress=XXXXXXXXXXXX\n") for nw_board_mac(). Returns byte length, or 0 on error.
+static inline size_t wpb_wlan_format_mac_bin(const uint8_t mac[WPB_WLAN_MAC_LEN], char *buf, size_t cap) {
+    static const char prefix[] = "Intf0MacAddress=";
+    static const char hex[] = "0123456789ABCDEF";
+    const size_t total = (sizeof(prefix) - 1u) + WPB_WLAN_MAC_LEN * 2u + 1u; // 29 bytes + NUL
+    if (!wpb_wlan_mac_valid(mac) || !buf || cap < total + 1u) return 0u;
+    for (size_t i = 0; i < sizeof(prefix) - 1u; ++i) buf[i] = prefix[i];
+    size_t pos = sizeof(prefix) - 1u;
+    for (size_t i = 0; i < WPB_WLAN_MAC_LEN; ++i) {
+        buf[pos++] = hex[(mac[i] >> 4) & 0xfu];
+        buf[pos++] = hex[mac[i] & 0xfu];
+    }
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
+    return pos;
 }
 
 // Build a validated Darwin IO80211Controller / IONetworkInterface descriptor.
@@ -1093,6 +1126,101 @@ static inline int wpb_netstack_publish_wlan(struct wpb_netstack_state *st, const
 static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
     if (st) st->wlan_uc_refused++;
     return -1;
+}
+
+// ============================================================================================================================
+// 11. PCIe D3cold endpoint-only veto (maakiopus 0217-PCI-host-common-let-only-endpoints-veto-d3cold.patch) & PM state tracking
+// ============================================================================================================================
+#define WPB_PCI_EXP_CAP_TYPE_SHIFT  4u
+#define WPB_PCI_EXP_CAP_TYPE_MASK   0xfu
+#define WPB_PCI_EXP_TYPE_ENDPOINT   0u
+#define WPB_PCI_EXP_TYPE_LEG_END    1u
+#define WPB_PCI_EXP_TYPE_RC_PORT    4u
+#define WPB_PCI_EXP_TYPE_RC_INT_EP  9u
+
+static inline int wpb_pci_is_endpoint_type(uint32_t pcie_exp_caps) {
+    uint32_t t = (pcie_exp_caps >> WPB_PCI_EXP_CAP_TYPE_SHIFT) & WPB_PCI_EXP_CAP_TYPE_MASK;
+    return (t == WPB_PCI_EXP_TYPE_ENDPOINT ||
+            t == WPB_PCI_EXP_TYPE_LEG_END ||
+            t == WPB_PCI_EXP_TYPE_RC_INT_EP) ? 1 : 0;
+}
+
+// Return 1 if the device is allowed to veto D3cold. When endpoint_only != 0 (default matching maakiopus 0217),
+// root ports and bridges cannot veto D3cold so the host controller stays in D0 without blocking endpoint sleep.
+static inline int wpb_pci_can_veto_d3cold(uint32_t pcie_exp_caps, int endpoint_only) {
+    if (!endpoint_only) return 1;
+    return wpb_pci_is_endpoint_type(pcie_exp_caps);
+}
+
+struct wpb_pm_state {
+    uint32_t suspended;
+    uint32_t d3cold_vetoed;
+    uint32_t suspend_count;
+    uint32_t resume_count;
+    uint32_t recover_count;
+};
+
+static inline void wpb_pm_init(struct wpb_pm_state *pm) {
+    if (pm) __builtin_memset(pm, 0, sizeof *pm);
+}
+
+// Structured PCIe/MHI recovery sequence: link-down clear -> DBI MSI reset -> MHI reset/ready wait -> worker wake.
+enum wpb_recover_step {
+    WPB_REC_IDLE = 0,
+    WPB_REC_LINK_DOWN = 1,
+    WPB_REC_MSI_RESET = 2,
+    WPB_REC_MHI_RESET = 3,
+    WPB_REC_WORKER_WAKE = 4,
+    WPB_REC_DONE = 5
+};
+
+struct wpb_recover_ops {
+    void *ctx;
+    void (*set_link_down)(void *ctx);
+    void (*reset_msi)(void *ctx);
+    int (*reset_mhi_wait)(void *ctx);
+    void (*wake_worker)(void *ctx);
+};
+
+struct wpb_recover_state {
+    enum wpb_recover_step step;
+    int last_error;
+    uint32_t completed_steps;
+};
+
+static inline void wpb_recover_init(struct wpb_recover_state *st) {
+    if (st) __builtin_memset(st, 0, sizeof *st);
+}
+
+static inline int wpb_recover_run(struct wpb_recover_state *st, const struct wpb_recover_ops *ops) {
+    if (!st || !ops) return -1;
+    st->last_error = 0;
+    st->completed_steps = 0u;
+
+    st->step = WPB_REC_LINK_DOWN;
+    if (ops->set_link_down) ops->set_link_down(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_LINK_DOWN);
+
+    st->step = WPB_REC_MSI_RESET;
+    if (ops->reset_msi) ops->reset_msi(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_MSI_RESET);
+
+    st->step = WPB_REC_MHI_RESET;
+    if (ops->reset_mhi_wait) {
+        int rc = ops->reset_mhi_wait(ops->ctx);
+        if (rc != 0) {
+            st->last_error = rc;
+            return rc;
+        }
+    }
+    st->completed_steps |= (1u << WPB_REC_MHI_RESET);
+
+    st->step = WPB_REC_WORKER_WAKE;
+    if (ops->wake_worker) ops->wake_worker(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_WORKER_WAKE);
+
+    st->step = WPB_REC_DONE;
+    return 0;
 }
 
 #ifdef __cplusplus

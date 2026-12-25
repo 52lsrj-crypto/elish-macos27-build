@@ -2,7 +2,7 @@
 // macOS 27.3 (26C5035r): registers UniXNU's software AES-CBC provider (drivers/SoftwareAES/NativeAES.cpp,
 // subclassing IOCryptoAcceleratorFamily::IOAESAccelerator). AppleImage4 starts on /defaults and waits
 // indefinitely for an IOAESAccelerator service while holding its expert lock; without one, /defaults never
-// finishes matching and IOKit never goes quiet.
+// finishes matching, IOKit never goes quiet, and WindowServer stalls/aborts waiting on IOKit/TimeSync.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSMetaClass.h>

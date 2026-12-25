@@ -43,6 +43,7 @@ int pipa_wifi_get_mac(uint8_t mac_out[6]) __attribute__((weak_import));
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pipa_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_PipaEthernet.cpp");
+extern "C" void boot_progress_stage(const char *text);
 
 // The radio runs: it answers the wireless requests and reports the link (pipa_eth_set_link's first call).
 static volatile bool gRadio;
@@ -59,14 +60,18 @@ static volatile bool gRadio;
 //      output's size.
 //   1  one byte: requests go through this connection
 //   5  one byte: events come through this connection's event pipe (no: the framework then listens on the kernel event socket)
+//   6  large-buffer Apple80211 request (_runLargeBufferCommandHelper): same layout with data[0x3c000] and request at +0x3c008
 //   7  one byte: the driver is a DriverKit one (no)
 // A set needs the administrator privilege, as the wireless daemon has.
 // The original sandbox profiles of the wireless daemons allow the class IO80211APIUserClient only (IO80211Family's, which is in the
 // collection, so the name cannot be taken here); the interface names those daemons in NativeSandboxGrantProcess, the kernel's grant
 // in place of the profile's verdict (IOUserClient.cpp, native_sandbox_grant).
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 class PipaWifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PipaWifiUserClient)
-    enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
+    enum { kDataAt = 8, kDataMax = 0x3c00, kLargeDataMax = 0x3c000 };
     bool administrator = false;
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
@@ -81,42 +86,54 @@ public:
         args->structureOutputSize = 1;
         return kIOReturnSuccess;
     }
-    IOReturn request(IOExternalMethodArguments *args) {
+    IOReturn request(uint32_t selector, IOExternalMethodArguments *args, uint32_t dataMax) {
         if (!gRadio || !&pipa_airport_request) return ENXIO;
-        uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
+        const uint32_t requestAt = kDataAt + dataMax;
+        const uint32_t inputSize = requestAt + 40u;
+        uint8_t *input = static_cast<uint8_t *>(IOMallocData(inputSize));
         if (!input) return kIOReturnNoMemory;
         IOReturn result = kIOReturnBadArgument;
         bool have = false;
+        uint32_t inLen = 0;
         if (IOMemoryDescriptor *in = args->structureInputDescriptor) {
+            inLen = static_cast<uint32_t>(in->getLength());
             // The caller's pages are wired for the copy (readBytes of an unprepared descriptor panics).
-            if (in->getLength() == kInputSize && in->prepare() == kIOReturnSuccess) {
-                have = in->readBytes(0, input, kInputSize) == kInputSize;
+            if (inLen >= inputSize && in->prepare() == kIOReturnSuccess) {
+                have = in->readBytes(0, input, inputSize) == inputSize;
                 in->complete();
             }
-        } else if (args->structureInput && args->structureInputSize == kInputSize) {
-            memcpy(input, args->structureInput, kInputSize); have = true;
+        } else if (args->structureInput) {
+            inLen = args->structureInputSize;
+            if (inLen >= inputSize) {
+                memcpy(input, args->structureInput, inputSize);
+                have = true;
+            }
         }
+        uint32_t code = 0, sent = 0, length = 0, room = 0;
+        int32_t reqType = -1;
         if (have) {
-            uint32_t code, sent, length;
-            memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
+            memcpy(&code, input, 4); memcpy(&sent, input + 4, 4);
+            memcpy(&reqType, input + requestAt + 16, 4);
+            memcpy(&length, input + requestAt + 24, 4);
             const bool set = code == PIPA_SIOCSA80211;
             // The request's own length field is not filled. A set's payload has the length sent in front of it; a get that brings
-            // an output buffer has that buffer's size (4 bytes: the value alone).
-            const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
+            // an output buffer has that buffer's size (4 bytes with sent == 0: the value alone; sent > 0 handles <= 4 B buffer GETs).
+            room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
                 if (set) length = sent;
-                else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
-                memcpy(input + kRequestAt + 24, &length, 4);
+                else if (sent) length = sent < room ? sent : room;
+                else if (room == 3 || room > 4) length = room < dataMax ? room : dataMax;
+                memcpy(input + requestAt + 24, &length, 4);
             }
-            if ((set || code == PIPA_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
+            if ((set || code == PIPA_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
                 if (set && !administrator) result = kIOReturnNotPrivileged;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    result = static_cast<IOReturn>(pipa_airport_request(code, input + kRequestAt, input + kDataAt, length));
+                    result = static_cast<IOReturn>(pipa_airport_request(code, input + requestAt, input + kDataAt, length));
                     if (!result && !set) {
-                        uint32_t value; memcpy(&value, input + kRequestAt + 20, 4);
-                        memcpy(&length, input + kRequestAt + 24, 4);
-                        if (length > kDataMax) length = kDataMax;
+                        uint32_t value; memcpy(&value, input + requestAt + 20, 4);
+                        memcpy(&length, input + requestAt + 24, 4);
+                        if (length > dataMax) length = dataMax;
                         const void *from = length ? static_cast<const void *>(input + kDataAt) : &value;
                         const uint32_t bytes = length ? length : 4;
                         if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
@@ -135,15 +152,27 @@ public:
                 }
             }
         }
-        IOFreeData(input, kInputSize);
+        if (!have || result == kIOReturnBadArgument || result == kIOReturnNotPrivileged || result == kIOReturnVMError) {
+            static unsigned rejected;
+            if (rejected++ < 24) {
+                IOLog("PipaEthernet: uc reject sel=%u have=%d in=%u/%u code=0x%x type=%d sent=%u len=%u room=%u admin=%d rc=0x%x\n",
+                      selector, have ? 1 : 0, inLen, inputSize, code, reqType, sent, length, room, administrator ? 1 : 0, result);
+            }
+        }
+        IOFreeData(input, inputSize);
         return result;
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
         switch (selector) {
-        case 0: return request(args);
+        case 0: return request(selector, args, kDataMax);
         case 1: return answerByte(args, 1);
         case 5: case 7: return answerByte(args, 0);
-        default: return kIOReturnUnsupported;
+        case 6: return request(selector, args, kLargeDataMax);
+        default: {
+            static unsigned unsupported;
+            if (unsupported++ < 24) IOLog("PipaEthernet: uc unsupported sel=%u\n", selector);
+            return kIOReturnUnsupported;
+        }
         }
     }
 };
@@ -188,6 +217,9 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PipaWifiInterface, IOEthernetInterface)
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 
 class PipaEthernetController : public IOEthernetController {
     OSDeclareDefaultStructors(PipaEthernetController)
@@ -204,6 +236,7 @@ public:
     IOWorkLoop *getWorkLoop() const override;
     bool start(IOService *provider) override;
     void free() override;
+    UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
     UInt32 outputPacket(__mbuf *m, void *param) override;
     const OSString *newVendorString() const override;
     const OSString *newModelString() const override;
@@ -211,6 +244,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn getHardwareAddress(IOEthernetAddress *addrP) override;
     IOReturn setMulticastMode(bool active) override;
+    IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override;
     IOReturn setPromiscuousMode(bool active) override;
 
     void deliverRxMbuf(__mbuf *m, UInt32 len);
@@ -244,6 +278,9 @@ IOWorkLoop *PipaEthernetController::getWorkLoop() const {
     return fWorkLoop;
 }
 
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 bool PipaEthernetController::start(IOService *provider) {
     if (!IOEthernetController::start(provider)) {
         IOLog("PipaEthernet: IOEthernetController::start failed\n");
@@ -258,15 +295,19 @@ bool PipaEthernetController::start(IOService *provider) {
     updateMacProperty(gEthMac);
     // SystemConfiguration takes the interface for Wi-Fi by this property (IOObjectConformsTo reads it), as on a Mac.
     setProperty("IOClassNameOverride", "IO80211Controller");
-    // An IEEE 802.11 medium: the family answers the interface's SIOCGIFMEDIA from this dictionary.
+    // An IEEE 802.11 medium: the family answers the interface's SIOCGIFMEDIA from this dictionary and IOSelectedMedium.
     if (OSDictionary *media = OSDictionary::withCapacity(1)) {
         IONetworkMedium *any = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
-        if (any && IONetworkMedium::addMedium(media, any) && publishMediumDictionary(media))
+        if (any && IONetworkMedium::addMedium(media, any) && publishMediumDictionary(media)) {
             fMedium = IONetworkMedium::getMediumWithType(getMediumDictionary(), any->getType());
+        }
         OSSafeReleaseNULL(any);
         media->release();
     }
-    if (!fMedium) IOLog("PipaEthernet: no IEEE 802.11 medium\n");
+    if (!fMedium || !setSelectedMedium(fMedium)) {
+        IOLog("PipaEthernet: failed to select IEEE 802.11 medium\n");
+        return false;
+    }
     if (!attachInterface(&fIface, false) || !fIface) {
         IOLog("PipaEthernet: attachInterface failed\n");
         return false;
@@ -275,7 +316,8 @@ bool PipaEthernetController::start(IOService *provider) {
     fIface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
     fIface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose sandbox profiles allow the original Wi-Fi user client and that open this one (IOUserClient.cpp).
-    fIface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+    fIface->setProperty("NativeSandboxGrantProcess",
+                        "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
     fIface->registerService();
     registerService();
     gEthCtrl = this;
@@ -283,6 +325,9 @@ bool PipaEthernetController::start(IOService *provider) {
           fIface, gEthMac[0], gEthMac[1], gEthMac[2], gEthMac[3], gEthMac[4], gEthMac[5]);
     return true;
 }
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 
 void PipaEthernetController::free() {
     if (gEthCtrl == this) gEthCtrl = nullptr;
@@ -296,10 +341,13 @@ UInt32 PipaEthernetController::outputPacket(__mbuf *m, void *param) {
     if (!m) return 0; // kIOReturnOutputSuccess
     if (&pipa_wifi_tx_active && &pipa_wifi_tx_mbuf && pipa_wifi_tx_active()) {
         // Ownership transfers to PipaAth11kWifi worker on rc == 0 (released via mbuf_freem after DMA copy).
-        if (pipa_wifi_tx_mbuf(m) == 0) return 0;
+        int rc = pipa_wifi_tx_mbuf(m);
+        if (rc == 0) return 0;
+        freePacket(m, 0);
+        return static_cast<UInt32>(rc < 0 ? -rc : ENOBUFS);
     }
     freePacket(m, 0);
-    return 0; // kIOReturnOutputSuccess
+    return ENOBUFS;
 }
 
 const OSString *PipaEthernetController::newVendorString() const {
@@ -337,6 +385,12 @@ IOReturn PipaEthernetController::setMulticastMode(bool active) {
     return kIOReturnSuccess;
 }
 
+IOReturn PipaEthernetController::setMulticastList(IOEthernetAddress *addrs, UInt32 count) {
+    (void)addrs;
+    (void)count;
+    return kIOReturnSuccess;
+}
+
 IOReturn PipaEthernetController::setPromiscuousMode(bool active) {
     (void)active;
     return kIOReturnSuccess;
@@ -358,7 +412,7 @@ void PipaEthernetController::flushRx() {
     if (fEnabled && fIface) (void)fIface->flushInputQueue();
 }
 
-static void applyLinkAddress(void);
+static int applyLinkAddress(void);
 
 void PipaEthernetController::updateWifiLink(bool up, UInt64 speedBps) {
     if (up) applyLinkAddress(); // before the link is reported, so DHCP starts with the right address
@@ -427,16 +481,25 @@ extern "C" int pipa_eth_ifname(char name[16]) {
 }
 
 extern "C" void pipa_eth_set_link(int up, uint64_t speed_bps) {
-    gRadio = true;
-    if (PipaEthernetController *ctrl = gEthCtrl) ctrl->updateWifiLink(up != 0, speed_bps);
+    const bool firstReady = !__atomic_exchange_n(&gRadio, true, __ATOMIC_ACQ_REL);
+    if (PipaEthernetController *ctrl = gEthCtrl) {
+        if (firstReady) {
+            ctrl->updateMacProperty(gEthMac);
+            (void)applyLinkAddress();
+        }
+        ctrl->updateWifiLink(up != 0, speed_bps);
+    }
 }
 
 // The address the en0 ifnet carries (ARP, DHCP, IPv6 and the unicast frames the access point sends all use it).
 static uint8_t gEthApplied[6];
 static bool gEthAppliedValid = false;
 
-static void applyLinkAddress(void) {
-    if (gEthAppliedValid && !memcmp(gEthApplied, gEthMac, sizeof gEthMac)) return;
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+static int applyLinkAddress(void) {
+    if (gEthAppliedValid && !memcmp(gEthApplied, gEthMac, sizeof gEthMac)) return 0;
     // en0 was attached before the radio had its address, and the IOMACAddress property alone does not change the interface's
     // link-layer address: set it as ifconfig ether does. Before BSD has attached en0 this fails (ENXIO) and is retried later.
     uint8_t mac[6];
@@ -457,21 +520,27 @@ static void applyLinkAddress(void) {
         }
         ifnet_list_free(list);
     }
+    static errno_t lastErr = 0;
     if (!rc) {
         memcpy(gEthApplied, mac, sizeof mac);
         gEthAppliedValid = true;
     }
-    IOLog("PipaEthernet: %s link address -> %02x:%02x:%02x:%02x:%02x:%02x (rc=%d)\n",
-          name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], rc);
+    if (!rc || rc != lastErr) {
+        lastErr = rc;
+        IOLog("PipaEthernet: %s link address -> %02x:%02x:%02x:%02x:%02x:%02x (rc=%d)\n",
+              name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], rc);
+    }
+    return rc == 0 ? 0 : -rc;
 }
 
 // Retried by the Wi-Fi driver until BSD has attached en0 (cheap once applied).
-extern "C" void pipa_eth_apply_mac(void) {
-    if (gEthCtrl) applyLinkAddress();
+extern "C" int pipa_eth_apply_mac(void) {
+    return gEthCtrl ? applyLinkAddress() : -ENXIO;
 }
 
 extern "C" void pipa_eth_set_mac(const uint8_t mac[6]) {
     if (!mac) return;
+    if (memcmp(gEthMac, mac, sizeof gEthMac) == 0) return;
     memcpy(gEthMac, mac, sizeof gEthMac);
     PipaEthernetController *ctrl = gEthCtrl;
     if (!ctrl) return; // start() has not run yet: it attaches en0 with gEthMac
@@ -483,6 +552,7 @@ extern "C" void pipa_ethernet_probe(void) {
     static bool started = false;
     if (started) return;
     started = true;
+    boot_progress_stage("eth: kext-load");
     const kern_return_t kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
     if (kext) {
         IOLog("PipaEthernet: IONetworkingFamily load failed: 0x%x\n", (unsigned)kext);
@@ -496,6 +566,7 @@ extern "C" void pipa_ethernet_probe(void) {
               parent ? (unsigned)parent->getClassSize() : 0u);
         return;
     }
+    boot_progress_stage("eth: preModLoad");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         IOLog("PipaEthernet: preModLoad failed\n");
@@ -503,6 +574,7 @@ extern "C" void pipa_ethernet_probe(void) {
     }
     pipa_ethernet_static_init();
     const IOReturn loaded = OSMetaClass::postModLoad(handle);
+    boot_progress_stage("eth: postModLoad");
     if (loaded) {
         IOLog("PipaEthernet: postModLoad failed: 0x%x\n", (unsigned)loaded);
         return;
@@ -531,3 +603,6 @@ extern "C" void pipa_ethernet_probe(void) {
     }
     IOLog("PipaEthernet: en0 controller started cleanly\n");
 }
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
