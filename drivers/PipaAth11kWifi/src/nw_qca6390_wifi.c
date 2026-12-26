@@ -193,4 +193,38 @@ void nw_wifi_stop(void) {
     g_hw = NULL;
     nw_wifi_buffer_pool_configure(0);
 }
-/* AWDL / P2P-device / ROC stubs are now provided by BootWatchdogPolicy.c. */
+
+/* AWDL / P2P-device / ROC hooks referenced by Ath12kWifi@aa9a1b024ffb nw_mainline.c.
+ * QCA6390 (ath11k) brings up standard STA Wi-Fi only; AWDL is an ath12k-only path. */
+void nw_awdl_bridge_init(void) {}
+void nw_awdl_bridge_drain_scan_events(void) {}
+void nw_awdl_bridge_preempt_roc(unsigned reason) { (void)reason; }
+void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) { (void)reason; }
+void nw_awdl_bridge_step(void) {}
+unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) { return maximum; }
+int nw_awdl_bridge_pending(void) { return 0; }
+void nw_awdl_bridge_shutdown(void) {}
+void nw_awdl_bridge_radio_off(void) {}
+void nw_awdl_rx_hook_unbind(const void *fn) { (void)fn; }
+int nw_vdev_table_init(void *table, const uint8_t primary_mac[6], uint8_t pdev_id) {
+    (void)table; (void)primary_mac; (void)pdev_id;
+    return 0;
+}
+void nw_vdev_set_primary_state(void *table, bool started, uint32_t home_freq_mhz) {
+    (void)table; (void)started; (void)home_freq_mhz;
+}
+void nw_roc_init(void *roc, const void *ops, void *ctx) {
+    (void)roc; (void)ops; (void)ctx;
+}
+uint32_t nw_roc_next_wait_ms(const void *roc, uint64_t now_ms) {
+    (void)roc; (void)now_ms;
+    return ~0u;
+}
+int nw_roc_preempt(void *roc, unsigned reason) {
+    (void)roc; (void)reason;
+    return 0;
+}
+uint32_t nw_roc_tick(void *roc, uint64_t now_ms) {
+    (void)roc; (void)now_ms;
+    return 0;
+}

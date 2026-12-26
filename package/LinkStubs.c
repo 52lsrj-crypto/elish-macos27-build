@@ -87,13 +87,19 @@ void sheng_dpu_vblank_arm(unsigned long long a) { (void)a; }
 unsigned long long sheng_dpu_vblank_last_abs(void) { return 0; }
 void sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }
 
-/* native_aks_call_detail, native_aks_per_user_not_found, and native_aks_soft_screen_lock
- * are now provided by KeyStoreProbe.cpp. */
+/* Optional AppleKeyStoreState diagnostic hooks referenced by NativeKeyStoreEvents.late.o */
+void native_aks_call_detail(unsigned int sel, int rc, const void *a, unsigned int b, const void *c, unsigned int d)
+{ (void)sel; (void)rc; (void)a; (void)b; (void)c; (void)d; }
+int native_aks_per_user_not_found(void) { return 0; }
+int native_aks_soft_screen_lock(void) { return 0; }
 
-/* ArmCpu optional platform sleep hook & scheduler flag.
- * arm64_platform_idle_{enter,resume}_hook and sheng_system_sleeping are now provided by BootWatchdogPolicy.c. */
+/* ArmCpu optional platform sleep/idle hooks & scheduler flags */
 void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = 0;
+boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_local_timer,
+    boolean_t (*migrate_local_timers)(void)) = 0;
+void (*arm64_platform_idle_resume_hook)(void *cpu_id) = 0;
 int sheng_sched_has_active_gpu_render(void) { return 0; }
+volatile u32 sheng_system_sleeping = 0;
 
 /* Optional USB debug console & direct UFS store readv hooks (NativeUfs / NativeRamBlock) */
 void qcom_usb_debug_write(const char *data, unsigned long size) { (void)data; (void)size; }
@@ -156,7 +162,7 @@ volatile unsigned native_flip_changes = 0;
 int boot_reset_bootloader(char *text, unsigned size) { (void)text; (void)size; return 0; }
 volatile u32 elish_usb_marker_ready = 1;
 volatile u32 elish_usb_marker_failed = 0;
-/* native_external_display_active is now provided by BootWatchdogPolicy.c. */
+volatile u32 native_external_display_active = 0;
 
 /* Optional ath11k upper-stack telemetry/hooks referenced by T970WifiProbe.cpp
  * during Stage 1-5 PCIe0/MHI bring-up (replaced when ath11k stack is linked). */
@@ -166,22 +172,3 @@ unsigned long long (*volatile nw_wifi_wr_clock)(void) = 0;
 void nw_wifi_wr_note(unsigned int off, unsigned int v) { (void)off; (void)v; }
 volatile unsigned int t970_wifi_stack[16];
 void t970_wifi_stack_run(unsigned long long barPa) { (void)barPa; }
-
-/* Optional weak_import hooks referenced by UniXNU/GopFramebuffer (bumped in UniXNU@05f072f).
- * Required as concrete symbols for arm64e.kernel static link ($auth_ptr$ia). */
-_Bool native_dpu_query_ubwc_surface(unsigned long long anchor_pa, unsigned int *out_total_bytes,
-    unsigned int *out_pixel_offset, unsigned int *out_pixel_pitch, unsigned int *out_flag_pitch) {
-    (void)anchor_pa; (void)out_total_bytes; (void)out_pixel_offset;
-    (void)out_pixel_pitch; (void)out_flag_pitch;
-    return 0;
-}
-unsigned long long native_legacy_surface_plane_offset(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-unsigned long long native_legacy_surface_plane_stride(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-unsigned long long native_legacy_surface_plane_width(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-unsigned long long native_legacy_surface_plane_height(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-unsigned long long native_legacy_surface_plane_element(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-unsigned long long native_legacy_surface_plane_size(void *surface, unsigned int plane) { (void)surface; (void)plane; return 0; }
-void *native_legacy_surface_copy_value(void *surface, const char *key, unsigned int *seed) { (void)surface; (void)key; (void)seed; return 0; }
-int qcom_dsi_backlight_set_level(int level_q16) { (void)level_q16; return (int)0xe00002c7u; /* kIOReturnUnsupported */ }
-int sheng_backlight_set_level(int level_q16) { (void)level_q16; return (int)0xe00002c7u; }
-int qcom_dsi_backlight_set_nits(int nits_q16) { (void)nits_q16; return (int)0xe00002c7u; }

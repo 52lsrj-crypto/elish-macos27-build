@@ -26,7 +26,6 @@ extern "C" {
 #define SWPAC_INSN_LDUR_SIMM9_64_BASE   0xf8400000u  // LDUR Xt, [Xn, #simm9]
 #define SWPAC_INSN_LDR_PRE64_BASE       0xf8400c00u  // LDR Xt, [Xn, #simm9]!
 #define SWPAC_INSN_LDAR_BASE            0x08dffc00u  // LDARB/H/32/64 (| (size<<30) | (Rn<<5) | Rt)
-#define SWPAC_INSN_STLR_BASE            0x089ffc00u  // STLRB/H/32/64 (| (size<<30) | (Rn<<5) | Rt)
 
 // ARMv8.3 FEAT_LRCPC: LDAPRB (0x38BFC000), LDAPRH (0x78BFC000), LDAPR32 (0xB8BFC000), LDAPR64 (0xF8BFC000)
 // Exact ARM DDI 0487 encoding: size[31:30] 111000 101 11111 1100 00 Rn[9:5] Rt[4:0]
@@ -38,13 +37,6 @@ extern "C" {
 #define SWPAC_MASK_MSR_PSTATE_IMM       0xfffff0ffu
 #define SWPAC_VAL_MSR_DIT_IMM           0xd503405fu  // MSR DIT, #imm
 #define SWPAC_VAL_MSR_SSBS_IMM          0xd503403fu  // MSR SSBS, #imm
-#define SWPAC_INSN_SB                   0xd50330ffu  // ARMv8.5 FEAT_SB: SB -> NOP
-#define SWPAC_INSN_MOV_XZR_BASE         0xaa1f03e0u  // MOV Xt, XZR (ORR Xt, XZR, XZR)
-#define SWPAC_MASK_SYSREG_RT            0xffffffe0u
-#define SWPAC_VAL_MRS_DIT               0xd53b42a0u  // MRS Xt, DIT  -> MOV Xt, XZR (or NOP if Rt==31)
-#define SWPAC_VAL_MSR_DIT_REG           0xd51b42a0u  // MSR DIT, Xt  -> NOP
-#define SWPAC_VAL_MRS_SSBS              0xd53b42c0u  // MRS Xt, SSBS -> MOV Xt, XZR (or NOP if Rt==31)
-#define SWPAC_VAL_MSR_SSBS_REG          0xd51b42c0u  // MSR SSBS, Xt -> NOP
 
 // Trapping ARMv8.3-A PAC / Pointer Auth / JS-Convert encodings:
 #define SWPAC_INSN_RETAA                0xd65f0bffu
@@ -97,23 +89,6 @@ extern "C" {
 #define SWPAC_PAR_PA_MASK               0x0000fffffffff000ULL
 #define SWPAC_PAR_ATTR_SHIFT            56u
 #define SWPAC_PAR_ATTR_NORMAL_MASK      0xf0u  // Device memory has ATTR[7:4] == 0
-
-// EL0 Tier-2 VA regions (64-bit macOS arm64e):
-//   - Standalone Mach-O executables: [0x100000000, 0x180000000) (safe with 08-decmpfs + cs_ready)
-//   - Uncompressed dyld_shared_cache: [0x180000000, 0x380000000) (8 GiB macOS 27 arm64e shared region)
-#define SWPAC_EL0_STANDALONE_MIN        0x100000000ULL
-#define SWPAC_EL0_SHARED_CACHE_MIN      0x180000000ULL
-#define SWPAC_EL0_SHARED_CACHE_MAX      0x380000000ULL
-
-static inline int swpac_patcher_el0_va_allowed(uint64_t va, int allow_standalone) {
-    if (va >= SWPAC_EL0_SHARED_CACHE_MIN && va < SWPAC_EL0_SHARED_CACHE_MAX) {
-        return 1;
-    }
-    if (allow_standalone && va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
-        return 1;
-    }
-    return 0;
-}
 
 // ============================================================================
 // 2. Rewrite Result Codes, Kinds & Telemetry Structures
@@ -172,7 +147,6 @@ typedef struct swpac_patcher_stats {
     uint32_t patched_ldraa;
     uint32_t patched_ldapr;
     uint32_t patched_pstate;
-    uint32_t patched_batch;
 } swpac_patcher_stats_t;
 
 // ============================================================================
@@ -343,48 +317,13 @@ static inline int swpac_compute_rewrite(uint32_t insn, int canonical_mode,
         return SWPAC_PATCH_OK;
     }
 
-    // 9b. ARMv8.4 FEAT_LRCPC2 zero-offset subset (imm9 == 0 only):
-    // LDAPUR (opc == 1) -> LDAR*, STLUR (opc == 0) -> STLR*. Non-zero imm9 stays Tier-3.
-    if ((insn & 0x3F200C00u) == 0x19000000u && ((insn >> 12) & 0x1ffu) == 0u) {
-        uint32_t size = (insn >> 30) & 3u;
-        uint32_t opc  = (insn >> 22) & 3u;
-        if (opc == 1u) {
-            plan->new_insn = (size << 30) | SWPAC_INSN_LDAR_BASE | (insn & 0x3ffu);
-            plan->kind     = SWPAC_RW_LDAR_LRCPC;
-            plan->rn       = (uint8_t)((insn >> 5) & 31u);
-            plan->rt       = (uint8_t)(insn & 31u);
-            plan->rc       = SWPAC_PATCH_OK;
-            return SWPAC_PATCH_OK;
-        }
-        if (opc == 0u) {
-            plan->new_insn = (size << 30) | SWPAC_INSN_STLR_BASE | (insn & 0x3ffu);
-            plan->kind     = SWPAC_RW_LDAR_LRCPC;
-            plan->rn       = (uint8_t)((insn >> 5) & 31u);
-            plan->rt       = (uint8_t)(insn & 31u);
-            plan->rc       = SWPAC_PATCH_OK;
-            return SWPAC_PATCH_OK;
-        }
-    }
-
-    // 10. ARMv8.4/v8.5 PSTATE immediate forms (MSR DIT/SSBS, #imm), FEAT_SB (SB), and
-    // system-register forms (MRS/MSR DIT/SSBS, parity with Tier-1 static rewriter).
-    // FEAT_FCMA (`FCADD`/`FCMLA`) and FEAT_FlagM (`CFINV`/`RMIF`/`SETF8`/`SETF16`) remain strict Tier-3 fallbacks.
+    // 10. ARMv8.4/v8.5 PSTATE immediate forms: MSR DIT, #imm / MSR SSBS, #imm -> NOP.
+    // Note: system-register forms (`MSR DIT/SSBS, Xt` & `MRS Xt, DIT/SSBS`), FEAT_FCMA (`FCADD`/`FCMLA`),
+    // and FEAT_FlagM (`CFINV`/`RMIF`/`SETF8`/`SETF16`) do NOT match and remain strict Tier-3 fallbacks.
     if ((insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_DIT_IMM ||
-        (insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_SSBS_IMM ||
-        insn == SWPAC_INSN_SB ||
-        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MSR_DIT_REG ||
-        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MSR_SSBS_REG) {
+        (insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_SSBS_IMM) {
         plan->new_insn = SWPAC_INSN_NOP;
         plan->kind     = SWPAC_RW_NOP_PSTATE_IMM;
-        plan->rc       = SWPAC_PATCH_OK;
-        return SWPAC_PATCH_OK;
-    }
-    if ((insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MRS_DIT ||
-        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MRS_SSBS) {
-        uint8_t rt = (uint8_t)(insn & 31u);
-        plan->new_insn = (rt == 31u) ? SWPAC_INSN_NOP : (SWPAC_INSN_MOV_XZR_BASE | rt);
-        plan->kind     = SWPAC_RW_NOP_PSTATE_IMM;
-        plan->rt       = rt;
         plan->rc       = SWPAC_PATCH_OK;
         return SWPAC_PATCH_OK;
     }
@@ -506,80 +445,6 @@ static inline int swpac_patcher_apply(int enabled, uint64_t va, uint32_t orig_in
     }
     return SWPAC_PATCH_OK;
 }
-
-static inline int swpac_patcher_is_batch_safe_kind(uint32_t kind) {
-    switch (kind) {
-    case SWPAC_RW_RET:
-    case SWPAC_RW_BR:
-    case SWPAC_RW_BLR:
-    case SWPAC_RW_NOP_PAC:
-    case SWPAC_RW_NOP_AUT:
-    case SWPAC_RW_NOP_XPAC:
-    case SWPAC_RW_LDAR_LRCPC:
-    case SWPAC_RW_NOP_PSTATE_IMM:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-// EL0 page-batch Tier-2 patcher: patches the faulting instruction at `va`, then linearly scans
-// the same already-validated 4 KiB physical page for unambiguous sibling PAC/LRCPC/PSTATE
-// instructions, coalescing D/I-cache maintenance to once per dirty 64-byte cache line.
-static inline int swpac_patcher_apply_page_batch(int enabled, uint64_t va, uint32_t orig_insn,
-                                                 int is_el1, int canonical_mode,
-                                                 const swpac_patcher_ops_t *ops,
-                                                 swpac_patcher_stats_t *st) {
-    int rc = swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, ops, st);
-    if (rc != SWPAC_PATCH_OK || is_el1) {
-        return rc;
-    }
-
-    uint64_t pa = 0ULL;
-    if (ops->va_to_pa(ops->ctx, va, 0, &pa) != SWPAC_PATCH_OK || (pa & 0xfffULL) != (va & 0xfffULL)) {
-        return SWPAC_PATCH_OK;
-    }
-    uint64_t va_page = va & ~0xfffULL;
-    uint64_t pa_page = pa & ~0xfffULL;
-    uint32_t *page_alias = ops->pa_to_alias(ops->ctx, pa_page);
-    if (!page_alias || (((uintptr_t)page_alias) & 3u) != 0u) {
-        return SWPAC_PATCH_OK;
-    }
-
-    uint32_t fault_idx = (uint32_t)((va & 0xfffULL) >> 2);
-    uint64_t dirty_lines = 0ULL;
-
-    for (uint32_t idx = 0u; idx < 1024u; ++idx) {
-        if (idx == fault_idx) continue;
-        uint32_t word = page_alias[idx];
-        swpac_rewrite_plan_t plan;
-        if (swpac_compute_rewrite(word, 1, &plan) != SWPAC_PATCH_OK) continue;
-        if (!swpac_patcher_is_batch_safe_kind(plan.kind)) continue;
-
-        uint32_t expected = word;
-        if (ops->cas_u32(ops->ctx, &page_alias[idx], &expected, plan.new_insn)) {
-            dirty_lines |= (1ULL << (idx >> 4));  // 16 words (64 bytes) per cache line
-            if (st) {
-                st->patched_total++;
-                st->patched_el0++;
-                st->patched_batch++;
-                swpac_record_kind(st, plan.kind);
-            }
-        }
-    }
-
-    // Coalesced PoU D/I-cache sync: at most one sync call per dirty 64-byte cache line.
-    uint64_t alias_page_va = (uint64_t)(uintptr_t)page_alias;
-    for (uint32_t line = 0u; line < 64u; ++line) {
-        if (dirty_lines & (1ULL << line)) {
-            uint64_t off = (uint64_t)line * 64ULL;
-            ops->sync_icache(ops->ctx, alias_page_va + off, va_page + off);
-        }
-    }
-    return SWPAC_PATCH_OK;
-}
-
- 
 
 #ifdef __cplusplus
 }
