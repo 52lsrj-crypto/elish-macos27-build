@@ -298,7 +298,7 @@ index 2f16e67..afd6f4c 100644
          if (r) {fail(8, r); break;}
          s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
          s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
-@@ -553,20 +552,27 @@ static void touchThread(void *, wait_result_t) {
+@@ -553,20 +552,29 @@ static void touchThread(void *, wait_result_t) {
          if (r) {fail(9, r); rows(*s); break;}
          mark(*s, 10);
          r = nvt_start_reports(&s->chip, &s->info);
@@ -319,7 +319,9 @@ index 2f16e67..afd6f4c 100644
          uint8_t data[NVT_POINT_DATA_LEN];
          unsigned sinceRead = 0, pass = 0, published = 0;
 -        unsigned wdt = 0;
-+        unsigned wdt = 0, failures = 0;
++        unsigned wdt = 0, failures = 0, stuckCount = 0;
++        int stuckX = -1, stuckY = -1;
++        bool stuckSuppressed = false;
          for (;;) {
              // The rows about every half second, whatever the reports do (the log copies them every 10 s).
              if (++pass % 250 == 0) rows(*s);
@@ -330,7 +332,7 @@ index 2f16e67..afd6f4c 100644
              native_touch_loop_step = 1;
              // A report when the line rose; without an edge for 500 ms, one anyway, in case the latch missed one. On the tablet
              // (2026-10-24) every finger report came with an edge, the lift included (676 edges, 671 reports in 5 strokes), and the
-@@ -579,7 +585,12 @@ static void touchThread(void *, wait_result_t) {
+@@ -579,7 +587,12 @@ static void touchThread(void *, wait_result_t) {
              }
              sinceRead = 0;
              native_touch_loop_step = 2;
@@ -344,7 +346,7 @@ index 2f16e67..afd6f4c 100644
              ++s->reads;
              for (unsigned q = 0; q < 24; ++q) s->last[q] = data[q];
              native_touch_loop_step = 3;
-@@ -587,78 +598,54 @@ static void touchThread(void *, wait_result_t) {
+@@ -587,78 +600,73 @@ static void touchThread(void *, wait_result_t) {
              if (recovery) {
                  ++s->recov;
                  // The stock driver downloads the firmware again after ten watchdog patterns in a row.
@@ -378,12 +380,33 @@ index 2f16e67..afd6f4c 100644
              native_touch_contacts = n;
              if (n) {native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y;}
              native_touch_loop_step = 5;
++            // Auto-release a latched ghost contact (e.g. corner (1560,44) stuck btn=1 for 31k reports).
++            if (n == 1) {
++                int dx = pts[0].x - stuckX, dy = pts[0].y - stuckY;
++                if (dx < 0) dx = -dx;
++                if (dy < 0) dy = -dy;
++                if (stuckX >= 0 && dx <= 16 && dy <= 16) {
++                    if (++stuckCount >= 1000 && !stuckSuppressed) {
++                        stuckSuppressed = true;
++                        elish_input_log("ELISH TOUCH: auto-release stuck contact (%d,%d) after %u reports\n",
++                                        pts[0].x, pts[0].y, stuckCount);
++                        if (published) { publish(0, nullptr, s->info); published = 0; }
++                    }
++                } else {
++                    stuckX = pts[0].x; stuckY = pts[0].y; stuckCount = 1; stuckSuppressed = false;
++                }
++            } else {
++                stuckX = -1; stuckY = -1; stuckCount = 0; stuckSuppressed = false;
++            }
++            const unsigned emitN = stuckSuppressed ? 0u : n;
              // An empty report only once after the last finger lifted: the reads without an edge return empty reports too.
-             if (n || published) publish(n, pts, s->info);
-+            if (!!n != !!published)
+-            if (n || published) publish(n, pts, s->info);
++            if (emitN || published) publish(emitN, pts, s->info);
++            if (!!emitN != !!published)
 +                elish_input_log("ELISH TOUCH: %s x=%d y=%d contacts=%u hid_reports=%u\n",
-+                      n ? "down" : "up", native_touch_last_x, native_touch_last_y, n, native_touch_hid_reports);
-             published = n;
++                      emitN ? "down" : "up", native_touch_last_x, native_touch_last_y, emitN, native_touch_hid_reports);
+-            published = n;
++            published = emitN;
          }
      } while (0);
      rows(*s);

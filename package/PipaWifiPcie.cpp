@@ -55,6 +55,7 @@ int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) __attri
 void nw_board_mac(uint8_t *a) __attribute__((weak_import)); // the address ath11k gives a radio whose firmware reports none
 void nw_wifi_set_platform(const struct lx_platform *p) __attribute__((weak_import));
 extern unsigned int ath11k_debug_mask __attribute__((weak_import));
+extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak_import));
 void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak_import));
 void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak_import));
 int nw_wifi_bss_count(void) __attribute__((weak_import));
@@ -532,8 +533,12 @@ bool registerWifiControlSocket() {
 // ---- ath11k/mac80211 -> PipaEthernet (en0) RX & link events ----
 void wifiEvScanDone(void) {
     int n = (&nw_wifi_bss_count) ? nw_wifi_bss_count() : 0;
+    const struct nw_wifi_stats *ws = (&nw_wifi_stats) ? &nw_wifi_stats : nullptr;
     static unsigned said;
-    if (said++ < 32) IOLog("PipaWifiPcie: scan complete (%d BSS seen)\n", n);
+    if (said++ < 32)
+        IOLog("PipaWifiPcie: scan complete (%d BSS seen) msi=%u scans=%u frames=%u bcn=%u seen=%u err=%d\n",
+              n, native_wifi_msi_count, ws ? ws->scans : 0u, ws ? ws->frames : 0u,
+              ws ? ws->beacons : 0u, ws ? ws->bss_seen : 0u, ws ? ws->last_err : 0);
     if (&pipa_airport_scan_done) pipa_airport_scan_done();
 }
 
@@ -1210,8 +1215,12 @@ void wifiAutoJoin(void *, wait_result_t) {
                 if (b.freq_mhz < 3000u) ++b24; else ++b5;
                 if (sl && b.ssid_len == sl && !memcmp(b.ssid, ssid, sl)) found = true;
             }
-            IOLog("PipaWifiPcie: auto join round %u: state=%u result=%d ctl=%u bss=%d (2.4G %d, 5G+ %d) best=%d dBm wanted=%s\n",
-                  round, st.state, st.result, gWifi.ctlConnects, n, b24, b5, best, sl ? (found ? "found" : "not seen") : "none");
+            const struct nw_wifi_stats *ws = (&nw_wifi_stats) ? &nw_wifi_stats : nullptr;
+            IOLog("PipaWifiPcie: auto join round %u: state=%u result=%d ctl=%u bss=%d (2.4G %d, 5G+ %d) best=%d dBm msi=%u fw=%02x scans=%u frames=%u bcn=%u seen=%u err=%d wanted=%s\n",
+                  round, st.state, st.result, gWifi.ctlConnects, n, b24, b5, best,
+                  native_wifi_msi_count, gWifi.fwServedMask,
+                  ws ? ws->scans : 0u, ws ? ws->frames : 0u, ws ? ws->beacons : 0u, ws ? ws->bss_seen : 0u, ws ? ws->last_err : 0,
+                  sl ? (found ? "found" : "not seen") : "none");
             // Once per minute: every network by channel, signal and name length, and whether its name equals the wanted one
             // exactly ("=") or only ignoring case ("~"). Other networks' names are not printed.
             if ((round % 12u) == 0u && n > 0) {

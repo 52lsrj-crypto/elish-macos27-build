@@ -52,6 +52,7 @@ extern "C" {
 extern "C" {
 int t970_rpmh_write(const char *name, uint32_t word, uint32_t value) __attribute__((weak_import));
 size_t qcom_usb_debug_write(const void *, size_t) __attribute__((weak_import));
+extern volatile int native_owner_addon_sbin_status __attribute__((weak_import));
 int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void sheng_fw_close(void *handle) __attribute__((weak_import));
@@ -742,7 +743,8 @@ void powerResult(bool enabled, int e) {
 void serve() {
     struct qbt_transport_ops transport = {nullptr, transportWake, requestPower};
     int e = qbt_transport_init(&transport);
-    elish_input_log("ELISH BT UART: transport init=%d\n", e);
+    elish_input_log("ELISH BT UART: transport init=%d addon_sbin=%d\n", e,
+                    &native_owner_addon_sbin_status ? native_owner_addon_sbin_status : -999);
     if (e) {note("uart.sk init %d", e); t970_bt_sk[0] = 3; t970_bt_sk[1] = uint32_t(e); return;}
     bt.serving = true; gQuiet = true;
     powerResult(true, 0);                                   // registers com.apple.uart.sk.bluetooth and answers kern.qbt_boot

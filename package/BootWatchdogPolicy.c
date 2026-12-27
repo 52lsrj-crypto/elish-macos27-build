@@ -29,7 +29,12 @@ static const char policy_tail[] = "</dict></plist>\n";
 // and burn RAM/CPU/UFS. Strictly opt-in via `trim-daemons=1` or `pipa-perf=1` (default 0).
 static const char *const pipa_trimmed_daemons[] = {
  "com.apple.metadata.mds",
+ "com.apple.metadata.mds.index",
+ "com.apple.metadata.mds.index.readonly",
+ "com.apple.metadata.mds.scan",
+ "com.apple.metadata.mds.spindump",
  "com.apple.mds_stores",
+ "com.apple.msrpc.mdssvc",
  "com.apple.cloudd",
  "com.apple.bird",
  "com.apple.analyticsd",
