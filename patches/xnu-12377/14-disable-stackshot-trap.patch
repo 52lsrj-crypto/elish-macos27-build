@@ -1,0 +1,25 @@
+elish: disable non-panic stackshot_trap() to prevent Debugger synch pending panics.
+
+User-space callers (spindump, tailspind, ReportCrash, watchdogd, etc.) invoke
+stack_snapshot_with_config -> kern_stack_snapshot_internal -> stackshot_trap ->
+DebuggerTrapWithState(DBOP_STACKSHOT) -> DebuggerXCallEnter, which panics with
+"Debugger synch pending on cpu X @model_dep.c:1251" whenever any peer core is
+busy or slow to answer the synchronous debugger IPI.
+
+Return KERN_NOT_SUPPORTED immediately from stackshot_trap(). Panic-time
+stackshots bypass stackshot_trap() and remain unaffected.
+
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -1168,7 +1168,11 @@ stackshot_trap(void)
+ 	stackshot_stats.last_abs_start = mach_absolute_time();
+ 	stackshot_stats.last_abs_end = 0;
+ 
++#if 1
++	rv = KERN_NOT_SUPPORTED;
++#else
+ 	rv = DebuggerTrapWithState(DBOP_STACKSHOT, NULL, NULL, NULL, 0, NULL, FALSE, 0, NULL);
++#endif
+ 
+ 	stackshot_stats.last_abs_end = mach_absolute_time();
+ 	stackshot_stats.stackshots_taken++;
