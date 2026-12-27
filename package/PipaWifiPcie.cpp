@@ -1842,7 +1842,6 @@ void wifiThread(void *, wait_result_t) {
         }
         platPoll();
         int active = nw_wifi_step();
-        if (&pipa_airport_tick) pipa_airport_tick();
         if ((++rowTicks & 0xffu) == 0u) formatRows(phyPolls, "stage5-ath11k-running");
         if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) {
             if (++spinStreak < 32u) continue;

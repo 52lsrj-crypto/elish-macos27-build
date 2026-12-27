@@ -13,9 +13,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SHENG_WIFI_CAPS_BYTES 23u
-// AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks, and
-// the end of a scan reported by the scan-done event.
+#define SHENG_WIFI_CAPS_BYTES 12u
+// TKIP, AES, AES-CCM, power management, short slot and preamble, WPA1, WPA2, WME, short guard interval at 20 MHz, scans that name
+// networks, the end of a scan reported by the scan-done event, 802.11w MFP and WPA3-SAE (WEP bit 0 stays off).
 #define SHENG_WIFI_CAP_TKIP 1u
 #define SHENG_WIFI_CAP_WPA1 13u
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u
