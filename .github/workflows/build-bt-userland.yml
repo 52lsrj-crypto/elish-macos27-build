@@ -1,0 +1,67 @@
+name: Build QcaBluetooth macOS 27.3 open-source userland (BlueTool + QcaBTType0.dylib)
+
+on:
+  workflow_dispatch:
+    inputs:
+      out_release_tag:
+        description: "Private release tag in elish-macos27-port for BlueTool and QcaBTType0.dylib"
+        required: false
+        default: "macos27-bt-userland-v1"
+        type: string
+      pagesize:
+        description: "Code-signing page size (4096 for elish)"
+        required: false
+        default: "4096"
+        type: string
+
+env:
+  PRIVATE_REPO: 52lsrj-crypto/elish-macos27-port
+
+permissions:
+  contents: read
+
+jobs:
+  build-bt-oss:
+    name: Build BlueTool + QcaBTType0.dylib (arm64e macos27, 4K)
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Select Xcode 26.6
+        run: |
+          set -euo pipefail
+          DEV_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+          [ -d "$DEV_DIR" ] || DEV_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          "$DEV_DIR/usr/bin/xcodebuild" -version
+
+      - name: Clone UniXNU/QcaBluetooth
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/UniXNU/QcaBluetooth.git "$RUNNER_TEMP/QcaBluetooth"
+          git -C "$RUNNER_TEMP/QcaBluetooth" log -1 --oneline
+
+      - name: Build BlueTool and QcaBTType0.dylib (arm64e-apple-macos27.0, pagesize=${{ inputs.pagesize }})
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/bt-oss"
+          mkdir -p "$OUT"
+          python3 "$RUNNER_TEMP/QcaBluetooth/tools/build-bluetool.py" --output "$OUT" --os macos27 --pagesize "${{ inputs.pagesize }}"
+          python3 "$RUNNER_TEMP/QcaBluetooth/tools/build-type0.py" --output "$OUT" --os macos27 --pagesize "${{ inputs.pagesize }}"
+          ls -lh "$OUT"
+          codesign --display --verbose=4 "$OUT/BlueTool" 2>&1 | grep -E "Identifier=|CDHash="
+          codesign --display --verbose=4 "$OUT/QcaBTType0.dylib" 2>&1 | grep -E "Identifier=|CDHash="
+          tar -czf "$RUNNER_TEMP/qbt-oss-macos27-4k.tar.gz" -C "$OUT" BlueTool QcaBTType0.dylib
+          shasum -a 256 "$RUNNER_TEMP/qbt-oss-macos27-4k.tar.gz"
+
+      - name: Upload to private release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.out_release_tag }}"
+          if ! gh release view "$TAG" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$PRIVATE_REPO" \
+              --title "elish QcaBluetooth OSS userland ($TAG)" \
+              --notes "Open-source BlueTool + QcaBTType0.dylib built from UniXNU/QcaBluetooth (--os macos27 --pagesize ${{ inputs.pagesize }})."
+          fi
+          gh release upload "$TAG" -R "$PRIVATE_REPO" "$RUNNER_TEMP/qbt-oss-macos27-4k.tar.gz" --clobber
