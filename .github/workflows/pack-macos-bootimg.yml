@@ -21,7 +21,7 @@ on:
       reset_delay:
         description: "Seconds to wait before PSCI reset (0 = no reset probe)"
         required: false
-        default: "5"
+        default: "0"
         type: string
       reset_after:
         description: "Optional Stage-4 symbol inside reset_in (empty = Stage-3 post-MMU)"
